@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+from homeassistant.components import recorder as ha_recorder
 from homeassistant.components.recorder import statistics as recorder_statistics
 from homeassistant.components.sensor import SensorStateClass
 from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, PERCENTAGE
@@ -411,6 +412,12 @@ def test_statistics_backfill_excludes_local_today_and_deduplicates_hours(
         return target(*args)
 
     monkeypatch.setattr(
+        ha_recorder,
+        "get_instance",
+        lambda _: SimpleNamespace(async_add_executor_job=async_add_executor_job),
+    )
+
+    monkeypatch.setattr(
         statistics_import,
         "_value_sensor_entity_id",
         lambda _hass, _entry, _portfolio_id: "sensor.portfolio_value_123",
@@ -469,7 +476,6 @@ def test_statistics_backfill_excludes_local_today_and_deduplicates_hours(
                 else None
             )
         ),
-        async_add_executor_job=async_add_executor_job,
     )
     entry = SimpleNamespace(data={"portfolio_id": "123"})
     coordinator = SimpleNamespace(
@@ -617,6 +623,12 @@ def test_sparse_history_never_imports_a_reconstructed_high_water_mark(monkeypatc
     async def async_add_executor_job(target, *args):
         return target(*args)
 
+    monkeypatch.setattr(
+        ha_recorder,
+        "get_instance",
+        lambda _: SimpleNamespace(async_add_executor_job=async_add_executor_job),
+    )
+
     async def unavailable_historic_series():
         raise RuntimeError("optional historic endpoint unavailable")
 
@@ -634,7 +646,6 @@ def test_sparse_history_never_imports_a_reconstructed_high_water_mark(monkeypatc
                 else None
             )
         ),
-        async_add_executor_job=async_add_executor_job,
     )
     coordinator = SimpleNamespace(
         portfolio_currency="AUD",

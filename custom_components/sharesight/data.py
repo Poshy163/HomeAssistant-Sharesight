@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -15,10 +16,7 @@ if TYPE_CHECKING:
 class SharesightRuntimeData:
     """State for a single configured portfolio, stored on the config entry.
 
-    Mirrors the objects previously kept in
-    ``hass.data[DOMAIN][entry.entry_id]``: the ``client`` field is the former
-    ``sharesight_client`` key, and ``market_sensors`` / ``cash_sensors`` /
-    ``holding_sensors`` are the same mutable lists the platforms append to.
+    Holds the API connection and discovery state for this portfolio.
     """
 
     coordinator: SharesightCoordinator
@@ -32,13 +30,18 @@ class SharesightRuntimeData:
     # of these lists once per (item x description) pair.
     market_sensors: list[Any] = field(default_factory=list)
     cash_sensors: list[Any] = field(default_factory=list)
-    holding_sensors: list[Any] = field(default_factory=list)
+    # The startup and manual history imports share one entry-scoped task.
+    backfill_task: asyncio.Task[None] | None = None
     # Display-name membership for dynamic discovery callbacks.
     created_unique_ids: set[str] = field(default_factory=set)
     # Actual sensor registry identities claimed during this platform setup.
     # Kept separate from display names so historical candidate adoption is
     # one-to-one even when two old slug recipes collide.
     claimed_sensor_unique_ids: set[str] = field(default_factory=set)
+    discovered_holdings: set[str] = field(default_factory=set)
+    # Registry identities and discovery names owned by each per-item device.
+    device_sensor_claims: dict[str, dict[str, str]] = field(default_factory=dict)
+    last_prune_poll: int | None = None
     # device_id -> consecutive polls its item has been missing from the
     # portfolio, counted only while auto-removal is enabled (see __init__).
     stale_device_strikes: dict[str, int] = field(default_factory=dict)

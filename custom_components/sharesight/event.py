@@ -55,13 +55,15 @@ class SharesightActivityEvent(SharesightBaseEntity, EventEntity):
 
     _attr_event_types = EVENT_TYPES
     _attr_translation_key = "activity"
+    _unrecorded_attributes = frozenset({"items"})
 
     def __init__(self, coordinator, portfolio_id, edge):
         super().__init__(coordinator, portfolio_id, edge)
         # Sequence id of the last activity batch fired, so a keep-last-good
         # cached coordinator return (same self.data, re-notified listeners)
         # does not replay a batch that was already emitted.
-        self._last_fired_seq: int | None = None
+        self._last_fired_seq: int | None = (coordinator.data or {}).get("activity_events_seq")
+        self._was_unavailable = False
         self._attr_unique_id = f"{self._resource_id}_activity_events_{APP_VERSION}"
         self.entity_id = f"event.sharesight_activity_{self._resource_id}"
         # Attach to the Portfolio device (same identifiers as the portfolio
@@ -82,16 +84,26 @@ class SharesightActivityEvent(SharesightBaseEntity, EventEntity):
         """
         data = self.coordinator.data or {}
         events = data.get("activity_events")
-        if not isinstance(events, dict) or not events:
-            return
-
-        # Skip cached returns: the coordinator stamps a fresh sequence id on
-        # each freshly-diffed batch, so an unchanged seq means this same batch
-        # was already fired on an earlier update and must not replay.
         seq = data.get("activity_events_seq")
-        if seq is not None and seq == self._last_fired_seq:
+        if not self.coordinator.last_update_success:
+            self._was_unavailable = True
+            super()._handle_coordinator_update()
+            return
+        recovered = self._was_unavailable
+        self._was_unavailable = False
+        if (
+            not isinstance(events, dict)
+            or not events
+            or (seq is not None and seq == self._last_fired_seq)
+        ):
+            # Publish availability/recovery even without a new activity record.
+            super()._handle_coordinator_update()
             return
         self._last_fired_seq = seq
+        if recovered:
+            # Publish the restored timestamp before any genuinely new events;
+            # HA event triggers ignore the first transition from unavailable.
+            super()._handle_coordinator_update()
 
         for event_type in self._attr_event_types:
             items = events.get(event_type)

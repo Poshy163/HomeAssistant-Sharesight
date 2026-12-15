@@ -30,18 +30,27 @@ from .const import (
     API_URL_BASE,
     CONF_ACCOUNT_TYPE,
     CONF_AUTO_REMOVE_STALE_DEVICES,
+    CONF_ENABLE_BROKER_ALLOCATION,
+    CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY,
     CONF_ENABLE_EXTENDED_PERFORMANCE,
     CONF_ENABLE_HOLDING_ENTITIES,
+    CONF_ENABLE_INDEX_COMPARISON,
     CONF_ENABLE_LTS_BACKFILL,
     CONF_SCAN_INTERVAL,
     DEFAULT_ACCOUNT_TYPE,
     DEFAULT_AUTO_REMOVE_STALE_DEVICES,
+    DEFAULT_ENABLE_BROKER_ALLOCATION,
+    DEFAULT_ENABLE_CUSTOM_INVESTMENT_MATURITY,
     DEFAULT_ENABLE_EXTENDED_PERFORMANCE,
     DEFAULT_ENABLE_HOLDING_ENTITIES,
+    DEFAULT_ENABLE_INDEX_COMPARISON,
     DEFAULT_ENABLE_LTS_BACKFILL,
     DEFAULT_SCAN_INTERVAL,
 )
 from .data import SharesightConfigEntry
+
+# HA 2026.12 also includes issue descriptions and placeholders in the download.
+ISSUE_KEYS_TO_REDACT = {"portfolio_id", "entry_id", "detail", "name", "title", "email"}
 
 # Credentials and account identifiers on the config entry.
 _REDACT_ENTRY = {
@@ -84,6 +93,16 @@ async def async_get_config_entry_diagnostics(
         },
         "auth": _auth_state(entry, account_type),
         "options_effective": {
+            CONF_ENABLE_BROKER_ALLOCATION: entry.options.get(
+                CONF_ENABLE_BROKER_ALLOCATION, DEFAULT_ENABLE_BROKER_ALLOCATION
+            ),
+            CONF_ENABLE_INDEX_COMPARISON: entry.options.get(
+                CONF_ENABLE_INDEX_COMPARISON, DEFAULT_ENABLE_INDEX_COMPARISON
+            ),
+            CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY: entry.options.get(
+                CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY,
+                DEFAULT_ENABLE_CUSTOM_INVESTMENT_MATURITY,
+            ),
             CONF_SCAN_INTERVAL: entry.options.get(
                 CONF_SCAN_INTERVAL, int(DEFAULT_SCAN_INTERVAL.total_seconds())
             ),
@@ -129,6 +148,16 @@ async def async_get_config_entry_diagnostics(
             "end": coordinator.end_financial_year,
         },
         "poll_count": coordinator._poll_count,
+        "startup_pending": getattr(coordinator, "startup_pending", False),
+        "opening_values_pending": getattr(coordinator, "opening_values_pending", False),
+        "startup_seconds": dict(getattr(coordinator, "startup_timings", {})),
+        "stale_sources": sorted(
+            _redacted_text(k, coordinator.portfolio_id)
+            for k in getattr(coordinator, "stale_sources", ())
+        ),
+        "source_age_seconds": _redact_mapping_keys(
+            getattr(coordinator, "source_ages", {}), coordinator.portfolio_id
+        ),
     }
     diagnostics["api"] = {
         "client_version": await hass.async_add_executor_job(version, "SharesightAPI"),
@@ -161,7 +190,7 @@ async def async_get_config_entry_diagnostics(
         ),
         "logged_failure_count": len(coordinator._logged_failures),
     }
-    diagnostics["data_summary"] = {key: _summarise(value) for key, value in sorted(data.items())}
+    diagnostics["data_summary"] = await hass.async_add_executor_job(_summarise_data, dict(data))
     return diagnostics
 
 
@@ -250,6 +279,11 @@ def _carry_forward_ages(coordinator: Any) -> dict[str, int]:
         for key, (_payload, when) in cache.items()
         if isinstance(when, (int, float))
     }
+
+
+def _summarise_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Size large report payloads off the event loop using one snapshot."""
+    return {key: _summarise(value) for key, value in sorted(data.items())}
 
 
 def _summarise(value: Any) -> Any:

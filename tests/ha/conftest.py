@@ -1,12 +1,12 @@
 """Fixtures for the Home Assistant integration tests.
 
-These require ``pytest-homeassistant-custom-component``, which brings a real
-Home Assistant core.  They live under ``tests/ha/`` so the pure-logic suites in
-``tests/`` stay importable without it.
+These run against a real Home Assistant core. They live under ``tests/ha/``
+so portable tests can run without the Home Assistant pytest plugin.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -18,7 +18,6 @@ from homeassistant.components.application_credentials import (
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 from SharesightAPI import SharesightResponse
 
 from custom_components.sharesight.const import (
@@ -29,6 +28,7 @@ from custom_components.sharesight.const import (
 )
 
 from .. import fixtures as F
+from .plugin import MockConfigEntry
 
 CLIENT_ID = "test-client-id"
 CLIENT_SECRET = "test-client-secret"
@@ -161,3 +161,11 @@ def mock_api_fixture() -> Generator[AsyncMock]:
         flow_client.return_value.get_api_request = legacy_request
         flow_client.return_value.get_api_response = rich_request
         yield rich_request
+
+
+async def wait_for_reports(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Wait for just this portfolio's deferred reads, then drain HA state writes."""
+    async with asyncio.timeout(10):
+        while entry.runtime_data.coordinator.startup_pending:
+            await asyncio.sleep(0.01)
+    await hass.async_block_till_done()

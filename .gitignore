@@ -15,5 +15,6 @@ __pycache__/
 /coverage.xml
 /htmlcov/
 /.venv/
+/dist/
 *.whl
 *.tar.gz

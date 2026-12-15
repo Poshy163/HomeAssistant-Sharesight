@@ -962,6 +962,9 @@ def coordinator_data() -> dict[str, Any]:
         "holdings": {"holdings": OPEN_HOLDINGS, "value": report["value"]},
         "payouts": {"payouts": PAYOUTS},
         "upcoming_payouts": {"payouts": UPCOMING_PAYOUTS},
+        "upcoming_payments": {
+            "payouts": [payout for payout in UPCOMING_PAYOUTS if payout.get("paid_on")]
+        },
         "trades": {"trades": TRADES},
         "cash_accounts_v2": {"cash_accounts": CASH_ACCOUNTS_V2},
         "cash_account_transactions": {"cash_account_transactions": CASH_TRANSACTIONS},

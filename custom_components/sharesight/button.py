@@ -3,8 +3,7 @@
 Two buttons per portfolio:
 - Refresh — forces an immediate (debounced) coordinator poll.
 - Rebuild Value History — re-runs the long-term-statistics backfill that
-  normally only runs once at startup, including supported recent risk and
-  value-trend history, so users can recover it on demand.
+  normally only runs once at startup, including supported recent value trends.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from .const import APP_VERSION
 from .coordinator import SharesightCoordinator
 from .data import SharesightConfigEntry
 from .entity import SharesightBaseEntity
-from .statistics_import import async_backfill_value_statistics
+from .statistics_import import async_schedule_value_statistics
 
 PARALLEL_UPDATES = 0
 
@@ -71,14 +70,7 @@ class SharesightRebuildValueHistoryButton(SharesightBaseEntity, ButtonEntity):
         self._attr_device_info = self._service_device_info("account", "Account", "Account")
 
     async def async_press(self) -> None:
-        """Schedule the idempotent value-history backfill in the background.
-
-        Entry-scoped so a reload/unload cancels an in-flight rebuild (matching
-        the startup backfill in ``__init__.async_setup_entry``).  The backfill
-        upserts by ``(statistic_id, start)``, so re-running it is always safe.
-        """
-        self.coordinator.entry.async_create_background_task(
-            self.hass,
-            async_backfill_value_statistics(self.hass, self.coordinator.entry, self.coordinator),
-            "sharesight_lts_rebuild",
+        """Share an in-progress startup import or request a new background rebuild."""
+        async_schedule_value_statistics(
+            self.hass, self.coordinator.entry, self.coordinator, manual=True
         )

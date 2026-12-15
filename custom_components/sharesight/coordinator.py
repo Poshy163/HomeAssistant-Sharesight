@@ -32,19 +32,28 @@ that returns without raising - including the degraded ones.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Callable, Iterable
 from copy import deepcopy
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
+from functools import cached_property
 import itertools
+import json
 import logging
+import math
 import time
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from urllib.parse import quote
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import (
     TimestampDataUpdateCoordinator,
@@ -53,7 +62,7 @@ from homeassistant.helpers.update_coordinator import (
 from homeassistant.util import dt as dt_util
 from SharesightAPI import RETRYABLE_STATUS_CODES
 
-from . import analytics
+from . import analytics, reports
 from .api import (
     Endpoint,
     SharesightApiError,
@@ -62,8 +71,10 @@ from .api import (
     is_heavy_path,
 )
 from .const import (
+    CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY,
     CONF_ENABLE_EXTENDED_PERFORMANCE,
     CONF_SCAN_INTERVAL,
+    DEFAULT_ENABLE_CUSTOM_INVESTMENT_MATURITY,
     DEFAULT_ENABLE_EXTENDED_PERFORMANCE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -78,6 +89,7 @@ from .const import (
     SHARESIGHT_RATE_LIMIT_COOLDOWN,
     SLOW_PERIOD_REFRESH_EVERY,
     VALUE_TREND_LOOKBACK_DAYS,
+    issue_entry_scope,
 )
 from .dates import (
     financial_year_bounds,
@@ -88,27 +100,10 @@ from .dates import (
     years_ago,
 )
 
-# Home Assistant grew dedicated OAuth token-request exceptions; they subclass
-# aiohttp.ClientResponseError, so they MUST be caught ahead of any ClientError
-# clause or a permanently revoked refresh token is mistaken for a network blip
-# and retried forever instead of prompting reauthentication.
-try:  # pragma: no cover - depends on the running core version
-    from homeassistant.exceptions import (
-        OAuth2TokenRequestError,
-        OAuth2TokenRequestReauthError,
-        OAuth2TokenRequestTransientError,
-    )
-except ImportError:  # pragma: no cover - older cores raise ClientResponseError
-
-    class OAuth2TokenRequestError(Exception):  # type: ignore[no-redef]
-        """Placeholder so the except clauses stay well-formed."""
-
-    class OAuth2TokenRequestReauthError(OAuth2TokenRequestError):  # type: ignore[no-redef]
-        """Placeholder."""
-
-    class OAuth2TokenRequestTransientError(OAuth2TokenRequestError):  # type: ignore[no-redef]
-        """Placeholder."""
-
+try:
+    from homeassistant.helpers.update_coordinator import UpdateFailedUnreachable
+except ImportError:  # Older supported HA versions only have UpdateFailed.
+    UpdateFailedUnreachable = UpdateFailed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -188,6 +183,50 @@ def _get_scan_interval(entry: ConfigEntry | None) -> timedelta:
 class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
     """Coordinate polling of the Sharesight API for a single portfolio."""
 
+    # Set by the entry while running HA's first refresh. Direct refreshes
+    # outside config-entry setup always fetch all due sources.
+    startup_pending = False
+    opening_values_pending = False
+    _timezone_name: str | None = None
+    _portfolio_zone: tzinfo | None = None
+    _source_context: tuple[date, str, str, str] | None = None
+
+    @cached_property
+    def _snapshot_lock(self) -> asyncio.Lock:
+        """Serialise publication and source caches with the initial background read."""
+        return asyncio.Lock()
+
+    @cached_property
+    def startup_timings(self) -> dict[str, float]:
+        """One-off timings in seconds. Keys are fixed and contain no account data."""
+        return {}
+
+    @cached_property
+    def fresh_sources(self) -> set[str]:
+        """Sources fetched successfully for the latest published generation."""
+        return set()
+
+    @cached_property
+    def stale_sources(self) -> set[str]:
+        """Previously successful sources being served after a failed read."""
+        return set()
+
+    @property
+    def source_ages(self) -> dict[str, int]:
+        """Age in seconds of individual sources, including the oldest cash component."""
+        now = time.monotonic()
+        ages = {
+            key: max(0, int(now - when))
+            for key, (_, when) in self._carry_forward.items()
+            if key in self.data
+        }
+        if "cash_account_transactions" in self.data:
+            ages["cash_account_transactions"] = max(
+                (int(now - when) for _, when in self._cash_transactions_by_account.values()),
+                default=ages.get("cash_accounts_v2", 0),
+            )
+        return ages
+
     # Per-endpoint timeout (seconds).
     _ENDPOINT_TIMEOUT: int = 60
 
@@ -252,7 +291,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
 
         # Per-account transaction snapshots let one failed cash account retain
         # its own last good rows while other accounts continue updating.
-        self._cash_transactions_by_account: dict[int, list[dict[str, Any]]] = {}
+        self._cash_transactions_by_account: dict[int, tuple[list[dict[str, Any]], float]] = {}
 
         # Last good payload per optional key, so a parked endpoint's sensors
         # hold their reading instead of dropping out.  {key: (payload, when)}.
@@ -271,6 +310,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
 
         # Tiered polling.  Incremented once per genuinely successful poll.
         self._poll_count: int = 0
+        self.fresh_device_families: set[str] = set()
         self._slow_window_fy_bounds: tuple[str, str] | None = None
         # Transient slow-tier failures with no usable carried-forward payload.
         # Retry only these keys on the next eligible poll instead of waiting
@@ -285,10 +325,8 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         self._degraded_polls: int = 0
         self.degraded_reason: str | None = None
 
-        # Log de-duplication: {key: last message}.  The first (or a changed)
-        # failure logs at WARNING, identical repeats at DEBUG, and recovery
-        # logs once at INFO.  Without this a sustained outage wrote ~20
-        # identical WARNING lines per poll, forever.
+        # A changing countdown or transaction ID is still the same outage.
+        # Log one warning per failure key, then one recovery at INFO.
         self._logged_failures: dict[str, str] = {}
         # Latest plan holding-limit metadata observed on a report response.
         # None means Sharesight has not supplied the header pair this run.
@@ -305,7 +343,11 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         # baseline: when a missing feed first recovers, seed its existing
         # records silently instead of announcing the entire history as new.
         self._activity_sources_seeded: set[str] = set()
-        self._seen_holding_symbols: set[str] = set()
+        self._previous_holdings: dict[str, dict[str, Any]] = {}
+        self._pending_holding_events: dict[str, deque[dict[str, Any]]] = {
+            "holding_opened": deque(),
+            "holding_closed": deque(),
+        }
         self._holdings_snapshot_seeded: bool = False
         self._seen_daily_close_date: str | None = None
         self._activity_seeded: bool = False
@@ -396,33 +438,45 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         normalised["inception_date"] = parsed.isoformat()
         return normalised
 
-    def _portfolio_today(self) -> date:
+    async def _async_prepare_timezone(self, detail: dict[str, Any]) -> None:
+        """Resolve an IANA name off-loop, once per settings change."""
+        name = detail.get("tz_name") or detail.get("portfolio_tz_name")
+        name = str(name) if name else None
+        if name == self._timezone_name:
+            return
+        zone = await dt_util.async_get_time_zone(name) if name else None
+        self._timezone_name = name
+        self._portfolio_zone = zone
+        if name and zone is None:
+            self._log_failure(
+                "portfolio_timezone",
+                "Sharesight returned an unknown timezone; using Home Assistant time",
+            )
+        else:
+            self._log_recovery("portfolio_timezone", "Sharesight timezone recovered")
+
+    def _report_zone(self) -> tzinfo | None:
+        """Read the preloaded zone. Offline synchronous callers may initialise it directly."""
+        if self._timezone_name is None:
+            name = self._portfolio_detail.get("tz_name") or self._portfolio_detail.get(
+                "portfolio_tz_name"
+            )
+            if name:
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    return dt_util.get_time_zone(str(name))
+        return self._portfolio_zone
+
+    def portfolio_today(self) -> date:
         """Current calendar day in the portfolio's reporting timezone."""
-        timezone_name = self._portfolio_detail.get("tz_name") or self._portfolio_detail.get(
-            "portfolio_tz_name"
-        )
-        if timezone_name:
-            try:
-                return dt_util.utcnow().astimezone(ZoneInfo(str(timezone_name))).date()
-            except ZoneInfoNotFoundError, ValueError, TypeError:
-                self._log_failure(
-                    "portfolio_timezone",
-                    "Sharesight portfolio %s returned unknown timezone %r; using Home Assistant time",
-                    self.portfolio_id,
-                    timezone_name,
-                )
-        return dt_util.now().date()
+        zone = self._report_zone()
+        return dt_util.utcnow().astimezone(zone).date() if zone else dt_util.now().date()
 
     def portfolio_start_of_day(self, day: date) -> datetime:
         """Return portfolio-local midnight for a report cycle boundary."""
-        timezone_name = self._portfolio_detail.get("tz_name") or self._portfolio_detail.get(
-            "portfolio_tz_name"
-        )
-        if timezone_name:
-            try:
-                return datetime(day.year, day.month, day.day, tzinfo=ZoneInfo(str(timezone_name)))
-            except ZoneInfoNotFoundError, ValueError, TypeError:
-                pass
+        if zone := self._report_zone():
+            return datetime(day.year, day.month, day.day, tzinfo=zone)
         return dt_util.start_of_local_day(day)
 
     @property
@@ -473,9 +527,9 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
 
     def _log_failure(self, key: str, message: str, *args: Any) -> None:
-        """Log a failure once at WARNING; identical repeats go to DEBUG."""
+        """Log a failure once per outage, even when the countdown changes."""
         rendered = message % args if args else message
-        if self._logged_failures.get(key) == rendered:
+        if key in self._logged_failures:
             _LOGGER.debug(message, *args)
             return
         self._logged_failures[key] = rendered
@@ -491,81 +545,34 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
 
     async def _refresh_token_with_retries(self) -> str:
-        """Ensure a valid access token, retrying only transient failures.
-
-        Home Assistant raises ``OAuth2TokenRequestReauthError`` for a 4xx from
-        the token endpoint (a revoked grant, a deleted application credential)
-        and ``OAuth2TokenRequestTransientError`` for a 429/5xx.  Both subclass
-        ``aiohttp.ClientResponseError``, so a generic ``except ClientError``
-        catches the permanent one too - which is exactly what used to happen,
-        retrying a revoked token forever and never prompting reauth.  The
-        permanent case is therefore matched first and converted straight to
-        ``ConfigEntryAuthFailed``.
-        """
-        last_error: Exception | None = None
+        """Keep HA's typed authentication errors and retry transient token failures."""
         for attempt in range(self._TOKEN_RETRIES + 1):
             try:
                 await self.oauth_session.async_ensure_token_valid()
-                token = self.oauth_session.token or {}
-                access_token = token.get("access_token")
-                if not access_token:
-                    raise ConfigEntryAuthFailed(
-                        "Sharesight returned no access token; re-authentication is required"
-                    )
-                return str(access_token)
+                break
             except ConfigEntryAuthFailed:
+                # Since 2026.10 the OAuth helper supplies the translated reason.
                 raise
-            except OAuth2TokenRequestReauthError as err:
-                raise ConfigEntryAuthFailed(
-                    f"Sharesight rejected the stored credentials: {err}"
-                ) from err
-            except OAuth2TokenRequestTransientError as err:
-                last_error = err
-                if attempt < self._TOKEN_RETRIES:
-                    _LOGGER.debug(
-                        "Sharesight token refresh attempt %s/%s failed (%s: %s), retrying in %ss",
-                        attempt + 1,
-                        self._TOKEN_RETRIES + 1,
-                        type(err).__name__,
-                        err,
-                        self._TOKEN_RETRY_DELAY,
-                    )
-                    await asyncio.sleep(self._TOKEN_RETRY_DELAY)
-                    continue
-                raise
-            except (OAuth2TokenRequestError, aiohttp.ClientResponseError) as err:
-                if oauth_response_requires_reauth(err):
+            except (HomeAssistantError, aiohttp.ClientError, OSError) as err:
+                if (
+                    not isinstance(err, ConfigEntryNotReady)
+                    and isinstance(err, aiohttp.ClientResponseError)
+                    and oauth_response_requires_reauth(err)
+                ):
                     raise ConfigEntryAuthFailed(
                         f"Sharesight rejected the stored credentials: {err}"
                     ) from err
-                last_error = err
-                if attempt < self._TOKEN_RETRIES:
-                    await asyncio.sleep(self._TOKEN_RETRY_DELAY)
-                    continue
-                raise
-            except (aiohttp.ClientError, OSError, TimeoutError) as err:
-                last_error = err
-                if attempt < self._TOKEN_RETRIES:
-                    await asyncio.sleep(self._TOKEN_RETRY_DELAY)
-                    continue
-                raise
-            except HomeAssistantError as err:
-                # Older cores surface everything as a bare HomeAssistantError,
-                # so fall back to recognising the permanent OAuth error codes
-                # in the message.
-                message = str(err).lower()
-                if any(
-                    marker in message
-                    for marker in ("invalid_grant", "invalid_client", "access_denied")
-                ):
-                    raise ConfigEntryAuthFailed(f"Sharesight authentication failed: {err}") from err
-                last_error = err
-                if attempt < self._TOKEN_RETRIES:
-                    await asyncio.sleep(self._TOKEN_RETRY_DELAY)
-                    continue
-                raise
+                if attempt == self._TOKEN_RETRIES:
+                    raise
+                _LOGGER.debug(
+                    "Transient Sharesight token failure; retrying in %ss", self._TOKEN_RETRY_DELAY
+                )
+                await asyncio.sleep(self._TOKEN_RETRY_DELAY)
 
-        raise UpdateFailed(f"Exhausted Sharesight token refresh retries: {last_error}")
+        token = self.oauth_session.token or {}
+        if not (access_token := token.get("access_token")):
+            raise ConfigEntryAuthFailed("Sharesight returned no access token")
+        return str(access_token)
 
     # ------------------------------------------------------------------
     # Low-level request plumbing
@@ -594,26 +601,37 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             self._log_recovery("lockout", "Sharesight API cooldown has expired")
         return False
 
-    def _note_api_error(self, err: SharesightApiError) -> None:
+    def _note_api_error(self, err: SharesightApiError, access_token: str) -> None:
         """Apply the global back-pressure an API error calls for."""
         if err.is_rate_limited:
             duration = SHARESIGHT_RATE_LIMIT_COOLDOWN
-            if err.retry_after:
-                duration = max(duration, timedelta(seconds=float(err.retry_after)))
-            self._register_lockout(duration, err.detail)
+            if delay := analytics._f(err.retry_after):
+                duration = max(duration, timedelta(seconds=max(0, min(delay, 86400))))
+            self._register_lockout(duration, "rate limit reached")
         elif err.is_lockout:
-            # Sharesight reuses the plain 401 body for a merely-expired token,
-            # so only escalate to the ten-minute lockout once the token has
-            # already been refreshed this poll - which it always has, since
-            # every request path refreshes first.
-            self._register_lockout(SHARESIGHT_LOCKOUT_COOLDOWN, err.detail)
+            self._register_lockout(SHARESIGHT_LOCKOUT_COOLDOWN, "access token temporarily locked")
+            # A locally unexpired token can have been rejected by Sharesight.
+            # Mark this exact version expired so the shared HA OAuth session's
+            # lock handles one refresh after the mandatory cooldown. A late
+            # response for an older token must never invalidate a newer one.
+            token = self.entry.data.get("token")
+            if (
+                isinstance(token, dict)
+                and token.get("access_token") == access_token
+                and token.get("expires_at") != 0
+            ):
+                self.hass.config_entries.async_update_entry(
+                    self.entry, data={**self.entry.data, "token": {**token, "expires_at": 0}}
+                )
 
     async def _call(self, endpoint: Endpoint, access_token: str) -> Any:
         """One request with the concurrency controls and lockout guard applied."""
+        # Queued reports must not monopolise the general request pool while
+        # waiting for one of the three calculation slots.
+        if endpoint.heavy or is_heavy_path(endpoint.path):
+            async with self._heavy_request_semaphore, self._request_semaphore:
+                return await self._guarded_dispatch(endpoint, access_token)
         async with self._request_semaphore:
-            if endpoint.heavy or is_heavy_path(endpoint.path):
-                async with self._heavy_request_semaphore:
-                    return await self._guarded_dispatch(endpoint, access_token)
             return await self._guarded_dispatch(endpoint, access_token)
 
     async def _guarded_dispatch(self, endpoint: Endpoint, access_token: str) -> Any:
@@ -723,12 +741,12 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                     )
                 except SharesightApiError as fallback_err:
                     self._observe_response_headers(fallback_err.headers)
-                    self._note_api_error(fallback_err)
+                    self._note_api_error(fallback_err, access_token)
                     raise
                 self._observe_response_headers(fallback_result.headers)
                 self._fallback_routes.add(fallback_key)
                 return fallback_result.data
-            self._note_api_error(err)
+            self._note_api_error(err, access_token)
             raise
         self._observe_response_headers(result.headers)
         return result.data
@@ -764,6 +782,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                 severity=ir.IssueSeverity.WARNING,
                 translation_key="holding_limit",
                 translation_placeholders={"limit": str(limit), "total": str(total)},
+                **issue_entry_scope(self.entry.entry_id),
             )
         else:
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
@@ -771,13 +790,28 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
     async def _gather(
         self, endpoints: Iterable[Endpoint], access_token: str
     ) -> list[tuple[Endpoint, Any]]:
-        """Run endpoints concurrently, pairing each with its result or error."""
+        """Share identical wire requests, retaining every logical destination."""
         endpoints = list(endpoints)
+        requests: dict[tuple[str, str, str, str | None], Endpoint] = {}
+        signatures = [
+            (
+                ep.version,
+                ep.path,
+                json.dumps(ep.params, sort_keys=True, separators=(",", ":")),
+                ep.fallback_version,
+            )
+            for ep in endpoints
+        ]
+        for signature, endpoint in zip(signatures, endpoints, strict=True):
+            requests.setdefault(signature, endpoint)
         results = await asyncio.gather(
-            *(self._call(endpoint, access_token) for endpoint in endpoints),
+            *(self._call(endpoint, access_token) for endpoint in requests.values()),
             return_exceptions=True,
         )
-        return list(zip(endpoints, results, strict=True))
+        by_request = dict(zip(requests, results, strict=True))
+        return [
+            (ep, by_request[signature]) for ep, signature in zip(endpoints, signatures, strict=True)
+        ]
 
     # ------------------------------------------------------------------
     # Optional endpoint cooldown bookkeeping
@@ -874,6 +908,21 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
     # ------------------------------------------------------------------
     # Holdings hygiene
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _valid_holdings_snapshot(rows: Any, *, require_ids: bool = False) -> bool:
+        """A partial row cannot prove that another holding disappeared."""
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("instrument") or {}, dict):
+                return False
+            symbol = analytics.holding_symbol(row)
+            if not isinstance(symbol, str) or not symbol.strip():
+                return False
+            if require_ids and row.get("id") in (None, "") and row.get("holding_id") in (None, ""):
+                return False
+        return True
 
     @staticmethod
     def _open_positions(holdings: Any) -> list[dict[str, Any]]:
@@ -1109,6 +1158,19 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                 "upcoming_payouts",
                 refresh_every=12,
             ),
+            # A holding may have gone ex already while its payment is still
+            # outstanding. Keep the ex-date window for undated payments.
+            Endpoint(
+                "v2",
+                f"portfolios/{pid}/payouts.json",
+                {
+                    "start_date": today.isoformat(),
+                    "end_date": (today + timedelta(days=365)).isoformat(),
+                    "use_date": "paid_on",
+                },
+                "upcoming_payments",
+                refresh_every=12,
+            ),
             Endpoint("v2", f"portfolios/{pid}/trades.json", None, "trades"),
             Endpoint("v2", "cash_accounts.json", None, "cash_accounts_v2", refresh_every=12),
             Endpoint(
@@ -1140,8 +1202,20 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             Endpoint("v3", "watchlist.json", None, "watchlist", refresh_every=12),
         ]
 
-        # Capital gains tax reports are only available for Australian
-        # portfolios (the API rejects them otherwise).
+        if self.entry.options.get(
+            CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY, DEFAULT_ENABLE_CUSTOM_INVESTMENT_MATURITY
+        ):
+            endpoints.append(
+                Endpoint(
+                    "v3",
+                    "custom_investments",
+                    {"portfolio_id": str(pid)},
+                    "custom_investments",
+                    refresh_every=12,
+                )
+            )
+
+        # Capital gains tax reports are only available for Australian portfolios.
         if str(self._portfolio_detail.get("country_code", "")).upper() == "AU":
             endpoints.extend(
                 [
@@ -1164,6 +1238,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                     ),
                 ]
             )
+        endpoints.extend(reports.optional_endpoints(self.entry, pid, today))
         return endpoints
 
     # ------------------------------------------------------------------
@@ -1180,6 +1255,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         deleted or access lost) raises ``ConfigEntryError`` with replacement
         guidance rather than treating a missing portfolio as bad OAuth.
         """
+        started = time.monotonic()
         access_token = await self._refresh_token_with_retries()
         endpoint = Endpoint(
             "v3",
@@ -1206,7 +1282,15 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                     translation_key="auth_error",
                     translation_placeholders={"detail": str(err.detail)},
                 ) from err
-            raise UpdateFailed(f"Sharesight startup fetch failed: {err.detail}") from err
+            failure = (
+                UpdateFailedUnreachable
+                if err.transport and not self._in_lockout()
+                else UpdateFailed
+            )
+            raise failure(
+                "Sharesight startup fetch failed",
+                retry_after=self._retry_after_seconds(),
+            ) from err
 
         if not isinstance(local_data, dict):
             raise UpdateFailed(
@@ -1225,7 +1309,9 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                 f"portfolio {self.portfolio_id}"
             )
         self._portfolio_detail = detail
-        self.current_date = self._portfolio_today()
+        await self._async_prepare_timezone(detail)
+        self.startup_timings["portfolio_detail"] = round(time.monotonic() - started, 3)
+        self.current_date = self.portfolio_today()
         self.start_financial_year, self.end_financial_year = get_financial_year_dates(
             self._portfolio_detail.get("financial_year_end"), self.current_date
         )
@@ -1242,69 +1328,93 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
     # Main update loop
     # ------------------------------------------------------------------
 
-    def _degrade(self, reason: str) -> dict[str, Any]:
-        """Serve the previous payload, or give up once it is too stale.
+    def _retry_after_seconds(self) -> int | None:
+        """Return a bounded delay suitable for HA's setup and polling scheduler."""
+        remaining = self._lockout_until - time.monotonic()
+        return min(86400, math.ceil(remaining)) if remaining > 0 else None
 
-        Returning stale data indefinitely is what let the integration look
-        healthy through a multi-hour outage.  Past the staleness limit this
-        raises so ``last_update_success`` finally flips and every entity goes
-        unavailable.
-        """
+    def _degrade(self, reason: str, *, unreachable: bool = False) -> dict[str, Any]:
+        """Keep the last complete snapshot only for the documented grace period."""
+        self.fresh_sources.clear()
+        self.fresh_device_families = set()
+        self._degraded_polls += 1
+        self.degraded_reason = reason
         limit = self._stale_data_limit()
         age = self.data_age
         if self.data and (age is None or age <= limit):
-            self._degraded_polls += 1
-            self.degraded_reason = reason
+            self.stale_sources.update({"report", "portfolios"})
             self._log_failure(
                 "degraded",
-                "Sharesight poll degraded (%s); serving data fetched %s ago (giving up after %s)",
+                "Sharesight poll degraded (%s); serving the previous snapshot for up to %s",
                 reason,
-                age or timedelta(0),
                 limit,
             )
             return self.data
-        raise UpdateFailed(reason)
+        failure = UpdateFailedUnreachable if unreachable else UpdateFailed
+        raise failure(reason, retry_after=self._retry_after_seconds())
+
+    def _valid_critical(self, endpoint: Endpoint, payload: Any) -> bool:
+        """Never replace a portfolio or a list of positions with a partial HTTP 200."""
+        if not isinstance(payload, dict):
+            return False
+        if endpoint.path == "portfolios":
+            return self._own_portfolio_entry(payload.get("portfolios")) is not None
+        report = payload.get("report")
+        if not isinstance(report, dict) or (
+            str(report.get("portfolio_id", self.portfolio_id)) != str(self.portfolio_id)
+            or analytics._f(report.get("value")) is None
+            or not self._valid_holdings_snapshot(report.get("holdings"))
+        ):
+            return False
+        return all(
+            isinstance(report.get(field, []), list)
+            and all(isinstance(row, dict) for row in report.get(field, []))
+            for field in ("cash_accounts", "sub_totals")
+        )
+
+    def _discard_sources(self, keys: Iterable[str]) -> None:
+        """Drop both the source and any diagnostic copy when the context changes."""
+        for key in keys:
+            self._carry_forward.pop(key, None)
+            getattr(self, "_raw_responses", {}).pop(key, None)
+            self.stale_sources.discard(key)
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch the latest data from Sharesight."""
+        """Fetch only critical sources on first setup, all due data thereafter."""
+        async with self._snapshot_lock:
+            return await self._async_poll()
+
+    async def _async_poll(self) -> dict[str, Any]:
         if self._in_lockout():
-            return self._degrade(
-                f"API cooldown active, {self.lockout_seconds_remaining}s remaining"
-            )
+            return self._degrade("API cooldown active")
 
         try:
             access_token = await self._refresh_token_with_retries()
         except ConfigEntryAuthFailed:
             raise
-        except (
-            aiohttp.ClientError,
-            OSError,
-            TimeoutError,
-            HomeAssistantError,
-        ) as token_error:
-            return self._degrade(f"token refresh failed: {token_error}")
+        except (aiohttp.ClientError, OSError, HomeAssistantError) as token_error:
+            return self._degrade(
+                f"token refresh failed: {type(token_error).__name__}",
+                unreachable=isinstance(token_error, (aiohttp.ClientConnectionError, OSError)),
+            )
 
-        today = self._portfolio_today()
-        self.current_date = today
-        new_fy_bounds = get_financial_year_dates(
-            self._portfolio_detail.get("financial_year_end"), today
-        )
-        if new_fy_bounds != (self.start_financial_year, self.end_financial_year):
-            self.start_financial_year, self.end_financial_year = new_fy_bounds
-
-        combined: dict[str, Any] = {}
+        started = time.monotonic()
+        today = self.portfolio_today()
+        initial = self.startup_pending and self._poll_count == 0
+        required = [
+            endpoint
+            for endpoint in self._required_endpoints(today)
+            if not initial or endpoint.key is None
+        ]
+        received: list[tuple[Endpoint, Any]] = []
+        missed: set[str] = set()
         failures: list[str] = []
-        critical_failed = False
-        auth_failure: SharesightApiError | None = None
-
-        # --- Required tier --------------------------------------------
-        required = self._required_endpoints(today)
+        unreachable = True
         _LOGGER.debug("Requesting %s required Sharesight endpoints", len(required))
         for endpoint, result in await self._gather(required, access_token):
-            is_critical = endpoint.key is None
+            critical = endpoint.key is None
             if isinstance(result, SharesightApiError):
-                failures.append(result.detail)
-                if result.is_not_found and is_critical:
+                if result.is_not_found and critical:
                     raise ConfigEntryError(
                         f"Sharesight portfolio {self.portfolio_id} is no longer "
                         "accessible. Add the replacement portfolio as a new entry.",
@@ -1313,180 +1423,117 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                         translation_placeholders={"portfolio_id": str(self.portfolio_id)},
                     )
                 if result.is_unauthorised and not result.is_lockout:
-                    auth_failure = result
-                self._log_failure(
-                    f"required:{endpoint.cooldown_key}",
-                    "Sharesight request failed: %s",
-                    result.detail,
-                )
-                critical_failed = critical_failed or is_critical
+                    raise ConfigEntryAuthFailed(
+                        "Sharesight returned an authentication error. Re-authentication required.",
+                        translation_domain=DOMAIN,
+                        translation_key="auth_error",
+                        translation_placeholders={"detail": "Access token rejected"},
+                    )
+            if isinstance(result, BaseException) or (
+                critical and not self._valid_critical(endpoint, result)
+            ):
+                if critical:
+                    unreachable &= isinstance(result, SharesightApiError) and result.transport
+                    source = "portfolios" if endpoint.path == "portfolios" else "report"
+                    failures.append(source)
+                elif endpoint.key:
+                    missed.add(endpoint.key)
                 continue
-            if isinstance(result, BaseException):
-                failures.append(f"endpoint={endpoint}, error={result}")
-                critical_failed = critical_failed or is_critical
-                continue
-            self._log_recovery(
-                f"required:{endpoint.cooldown_key}",
-                "Sharesight endpoint %s recovered",
-                endpoint,
-            )
-            self._merge(combined, endpoint, result)
+            received.append((endpoint, result))
 
-        if auth_failure is not None:
-            raise ConfigEntryAuthFailed(
-                "Sharesight returned an authentication error "
-                f"({auth_failure.detail}) - re-authentication required",
-                translation_domain=DOMAIN,
-                translation_key="auth_error",
-                translation_placeholders={"detail": str(auth_failure.detail)},
-            )
-
-        if critical_failed:
-            return self._degrade(
-                f"{len(failures)} required endpoint(s) failed: {'; '.join(failures[:3])}"
-            )
+        # Wait for both critical responses to pass validation before changing
+        # caches. A partial success cannot become next poll's fallback.
         if failures:
-            _LOGGER.debug(
-                "Sharesight poll continued with %s non-critical failure(s): %s",
-                len(failures),
-                "; ".join(failures[:3]),
+            return self._degrade(
+                f"required endpoint(s) failed: {', '.join(failures)}",
+                unreachable=unreachable and not self._in_lockout(),
             )
 
-        # --- Slow tier -------------------------------------------------
-        current_fy_bounds = (self.start_financial_year, self.end_financial_year)
-        slow_endpoints = self._slow_endpoints(today)
-        slow_keys = {endpoint.key for endpoint in slow_endpoints if endpoint.key is not None}
-        self._slow_retry_keys.intersection_update(slow_keys)
-        refresh_all_slow = (
-            self._poll_count % SLOW_PERIOD_REFRESH_EVERY == 0
-            or self._slow_window_fy_bounds != current_fy_bounds
-        )
-        if refresh_all_slow:
-            self._slow_window_fy_bounds = current_fy_bounds
-            active_slow = slow_endpoints
-        else:
-            active_slow = [
-                endpoint for endpoint in slow_endpoints if endpoint.key in self._slow_retry_keys
-            ]
-
-        attempted_slow_keys: set[str] = set()
-        retryable_slow_failures: set[str] = set()
-        if active_slow:
-            for endpoint, result in await self._gather(active_slow, access_token):
-                if endpoint.key is not None:
-                    attempted_slow_keys.add(endpoint.key)
-                if isinstance(result, BaseException):
-                    detail = (
-                        result.detail
-                        if isinstance(result, SharesightApiError)
-                        else f"endpoint={endpoint}, error={result}"
-                    )
-                    self._log_failure(
-                        f"slow:{endpoint.cooldown_key}",
-                        "Sharesight slow-tier request failed: %s",
-                        detail,
-                    )
-                    if endpoint.key is not None and (
-                        not isinstance(result, SharesightApiError)
-                        or result.transport
-                        or result.is_retryable
-                        or result.is_rate_limited
-                        or result.is_lockout
-                    ):
-                        retryable_slow_failures.add(endpoint.key)
-                    continue
-                self._log_recovery(
-                    f"slow:{endpoint.cooldown_key}",
-                    "Sharesight endpoint %s recovered",
-                    endpoint,
-                )
-                self._merge(combined, endpoint, result)
-
-        # Every attempted key now has a definitive outcome for this poll.
-        # Successful and permanent failures leave the fast-retry set; transient
-        # failures are added back below only if carry-forward cannot fill them.
-        self._slow_retry_keys.difference_update(attempted_slow_keys)
-
-        # --- Optional tier ---------------------------------------------
-        optional = self._optional_endpoints(today)
-        optional_keys = {endpoint.cooldown_key for endpoint in optional}
-        self._optional_retry_keys.intersection_update(optional_keys)
-        active = [
-            endpoint
-            for endpoint in optional
-            if endpoint.cooldown_key not in self._unsupported_endpoints
-            and not self._endpoint_on_cooldown(endpoint.cooldown_key)
-            and (
-                self._poll_count % max(1, endpoint.refresh_every) == 0
-                or endpoint.cooldown_key in self._optional_retry_keys
-            )
-        ]
-        deferred = len(optional) - len(active)
-        _LOGGER.debug(
-            "Requesting %s optional Sharesight endpoints (%s deferred by cadence, cooldown, or capability)",
-            len(active),
-            deferred,
-        )
-        attempted_optional_keys: set[str] = set()
-        retryable_optional_failures: dict[str, str] = {}
-        for endpoint, result in await self._gather(active, access_token):
-            attempted_optional_keys.add(endpoint.cooldown_key)
-            if isinstance(result, BaseException):
-                detail = (
-                    result.detail
-                    if isinstance(result, SharesightApiError)
-                    else f"endpoint={endpoint}, error={result}"
-                )
-                _LOGGER.debug("Optional Sharesight endpoint parked: %s (retrying later)", detail)
-                self._note_optional_failure(
-                    endpoint.cooldown_key,
-                    result if isinstance(result, SharesightApiError) else None,
-                )
-                source_key = endpoint.key or (
-                    "benchmark"
-                    if endpoint.path.removesuffix(".json").endswith("/benchmark")
-                    else None
-                )
-                if (
-                    endpoint.refresh_every > 1
-                    and source_key is not None
-                    and isinstance(result, SharesightApiError)
-                    and (
-                        result.is_rate_limited
-                        or result.transport
-                        or result.is_retryable
-                        or result.is_lockout
-                    )
-                ):
-                    retryable_optional_failures[endpoint.cooldown_key] = source_key
-                continue
-            self._note_optional_success(endpoint.cooldown_key)
+        combined: dict[str, Any] = {}
+        for endpoint, result in received:
             self._merge(combined, endpoint, result)
 
-        # As with the slow tier, only transient failures that remain genuinely
-        # source-less after carry-forward are re-added below.
-        self._optional_retry_keys.difference_update(attempted_optional_keys)
-
-        # --- Per-account cash transactions (optional) ------------------
-        await self._fetch_cash_transactions(combined, access_token)
-
-        # --- Replay anything the poll could not fetch ------------------
-        replayed = self._replay_missing(combined)
-        self._slow_retry_keys.update(key for key in retryable_slow_failures if key not in combined)
-        self._optional_retry_keys.update(
-            cooldown_key
-            for cooldown_key, source_key in retryable_optional_failures.items()
-            if source_key not in combined
+        own = self._own_portfolio_entry(combined.get("portfolios")) or {}
+        detail = {
+            **self._portfolio_detail,
+            **{
+                key: own[key]
+                for key in (
+                    "financial_year_end",
+                    "country_code",
+                    "currency_code",
+                    "inception_date",
+                    "interest_method",
+                    "tz_name",
+                )
+                if own.get(key) is not None
+            },
+        }
+        self._portfolio_detail = detail
+        await self._async_prepare_timezone(detail)
+        report_day = self.portfolio_today()
+        if report_day != today:
+            # A timezone change or midnight occurred while the first batch
+            # was in flight. Re-request the period windows with the new day.
+            for key in ("one-day", "one-week"):
+                combined.pop(key, None)
+            self._discard_sources(("one-day", "one-week"))
+        self.current_date = report_day
+        self.start_financial_year, self.end_financial_year = get_financial_year_dates(
+            detail.get("financial_year_end"), report_day
         )
-        if replayed:
-            _LOGGER.debug(
-                "Serving carried-forward Sharesight data for: %s",
-                ", ".join(sorted(replayed)),
+        try:
+            currency = self._portfolio_currency_for(combined)
+        except ValueError:
+            return self._degrade("required endpoint omitted the reporting currency")
+
+        context = (report_day, self.start_financial_year, currency, self._timezone_name or "")
+        rollover = self._source_context is not None and self._source_context != context
+        if rollover:
+            # Old periods and amounts may no longer describe the same dates
+            # or currency. Never replay yesterday's return as today's.
+            invalid = set(self._carry_forward) - combined.keys()
+            if self._source_context[2] == currency:
+                invalid -= {
+                    "trades",
+                    "cash_accounts_v2",
+                    "user_instruments",
+                    "my_user",
+                    "user_setting",
+                }
+            else:
+                self._cash_transactions_by_account.clear()
+            self._discard_sources(invalid)
+        self._source_context = context
+        self._track_sources(combined, missed)
+        if initial:
+            self.startup_timings["critical_reads"] = round(time.monotonic() - started, 3)
+        else:
+            await self._async_collect_additional(
+                combined,
+                report_day,
+                access_token,
+                force=rollover or self._slow_window_fy_bounds is None,
+                include_periods=report_day != today,
             )
 
-        # --- Derive everything else ------------------------------------
+        report = combined["report"]
+        fresh_device_families = set()
+        if self._valid_holdings_snapshot(report.get("holdings"), require_ids=True):
+            fresh_device_families.add("holding_")
+        if isinstance(rows := report.get("sub_totals"), list) and all(
+            isinstance(row.get("group_name"), str) and row["group_name"].strip() for row in rows
+        ):
+            fresh_device_families.add("market_")
+        if isinstance(rows := report.get("cash_accounts"), list) and all(
+            row.get("id") not in (None, "")
+            and (analytics.cash_identity(row) or "").startswith("id:")
+            for row in rows
+        ):
+            fresh_device_families.add("cash_")
+
         try:
-            self._post_process(combined, today)
+            self._post_process(combined, report_day)
         except (
             ValueError,
             TypeError,
@@ -1495,18 +1542,287 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             IndexError,
             ZeroDivisionError,
         ) as err:
-            _LOGGER.exception("Sharesight post-processing failed: %s", err)
-            return self._degrade(f"post-processing failed: {err}")
+            _LOGGER.debug("Sharesight post-processing failed", exc_info=True)
+            return self._degrade(f"post-processing failed: {type(err).__name__}")
 
         self._poll_count += 1
+        self.fresh_device_families = fresh_device_families
         self.data = combined
         self.data_timestamp = dt_util.utcnow()
-        if self._degraded_polls:
-            _LOGGER.info("Sharesight data is fresh again")
         self._degraded_polls = 0
         self.degraded_reason = None
-        self._logged_failures.pop("degraded", None)
+        self._log_recovery("degraded", "Sharesight data is fresh again")
         return self.data
+
+    async def async_finish_startup(self) -> None:
+        """Enrich the first generation without advancing the poll clock or cleanup."""
+        started = time.monotonic()
+        async with self._snapshot_lock:
+            if not self.startup_pending:
+                return
+            # A cancelled or superseded read must not leak into a later poll
+            # through the replay or diagnostic caches. Only the small bootstrap
+            # responses exist here. Keep actual transport cooldowns in force.
+            saved_sources = self._carry_forward.copy()
+            saved_raw = getattr(self, "_raw_responses", {}).copy()
+            saved_cash = self._cash_transactions_by_account.copy()
+            saved_fresh = self.fresh_sources.copy()
+            saved_stale = self.stale_sources.copy()
+            published = False
+            try:
+                if (
+                    self._poll_count != 1
+                    or self.is_degraded
+                    or not self.last_update_success
+                    or self._in_lockout()
+                    or self.portfolio_today() != self.current_date
+                ):
+                    return
+                initial_data = self.data
+                generation = self._poll_count
+                today = self.current_date
+                combined = {
+                    "report": dict(initial_data["report"]),
+                    "portfolios": initial_data["portfolios"],
+                }
+                access_token = await self._refresh_token_with_retries()
+
+                def still_current(expected: dict[str, Any]) -> bool:
+                    return (
+                        self.data is expected
+                        and self._poll_count == generation
+                        and not self.is_degraded
+                        and self.last_update_success
+                        and self.portfolio_today() == today
+                        and not getattr(self, "_shutdown_requested", False)
+                    )
+
+                # Start expensive opt-ins as soon as their inputs arrive, but
+                # keep their responses isolated until we can publish them.
+                # This group belongs to the entry's background task, including
+                # when HA unloads the entry after the first publication.
+                deferred: list[asyncio.Task[list[tuple[Endpoint, Any]]]] = []
+                async with asyncio.TaskGroup() as group:
+
+                    def defer(endpoint: Endpoint) -> None:
+                        deferred.append(group.create_task(self._gather([endpoint], access_token)))
+
+                    await self._async_collect_additional(
+                        combined, today, access_token, force=True, include_periods=True, defer=defer
+                    )
+                    if not still_current(initial_data):
+                        return
+                    pending = []
+                    for task in deferred:
+                        if task.done():
+                            self._consume_source(combined, *task.result()[0], optional=True)
+                        else:
+                            pending.append(task)
+                    self._post_process(combined, today)
+                    self.data = combined
+                    published = True
+                    self.startup_pending = bool(pending)
+                    self.startup_timings["normal_ready"] = round(
+                        self.startup_timings.get("setup", 0.0) + time.monotonic() - started, 3
+                    )
+                    # async_set_updated_data would reset the regular poll timer
+                    # and mark the entire feed healthy. Only notify listeners.
+                    self.async_update_listeners()
+
+                if not pending or not still_current(combined):
+                    return
+                # Never repeat analytics, event diffing or cleanup for late
+                # opt-ins. Preserve both the immutable earlier snapshot and
+                # the original poll/event sequence used by listeners.
+                enriched = dict(combined)
+                for task in pending:
+                    self._consume_source(enriched, *task.result()[0], optional=True)
+                reports.add_optional_reports(enriched, self.portfolio_id, today)
+                self.data = enriched
+                self.startup_pending = False
+                self.async_update_listeners()
+            except ConfigEntryAuthFailed:
+                self.entry.async_start_reauth_if_available(self.hass)
+            except (
+                aiohttp.ClientError,
+                OSError,
+                HomeAssistantError,
+                ValueError,
+                TypeError,
+                KeyError,
+                AttributeError,
+                IndexError,
+                ZeroDivisionError,
+                ExceptionGroup,
+            ) as err:
+                # Keep the validated data. Retry absent sources on the next
+                # real poll, without re-running the critical refresh right now.
+                self._slow_window_fy_bounds = None
+                self._log_failure(
+                    "enrichment", "Sharesight background refresh failed (%s)", type(err).__name__
+                )
+            finally:
+                if not published and self._poll_count == 1:
+                    self._carry_forward = saved_sources
+                    self._raw_responses = saved_raw
+                    self._cash_transactions_by_account = saved_cash
+                    self.fresh_sources = saved_fresh
+                    self.stale_sources = saved_stale
+                    self._slow_window_fy_bounds = None
+                self.startup_pending = False
+                self.startup_timings["background_reads"] = round(time.monotonic() - started, 3)
+
+    def _track_sources(self, combined: dict[str, Any], missed: set[str]) -> None:
+        """Begin tracking this generation, preserving failures until recovery."""
+        self.fresh_sources.clear()
+        self.fresh_sources.update(combined)
+        self.stale_sources.difference_update(combined)
+        self.stale_sources.update(missed.intersection(self._carry_forward))
+
+    def _optional_due(self, endpoint: Endpoint, force: bool) -> bool:
+        key = endpoint.cooldown_key
+        return (
+            key not in self._unsupported_endpoints
+            and not self._endpoint_on_cooldown(key)
+            and (
+                force
+                or self._poll_count % max(1, endpoint.refresh_every) == 0
+                or key in self._optional_retry_keys
+            )
+        )
+
+    def _consume_source(
+        self, combined: dict[str, Any], endpoint: Endpoint, result: Any, *, optional: bool
+    ) -> None:
+        """Apply one supplemental response and its independent failure policy."""
+        key = endpoint.key or "benchmark"
+        cooldown = endpoint.cooldown_key
+        if optional:
+            self._optional_retry_keys.discard(cooldown)
+        else:
+            self._slow_retry_keys.discard(key)
+        if not isinstance(result, BaseException):
+            if optional:
+                self._note_optional_success(cooldown)
+            self._log_recovery(f"source:{cooldown}", "Sharesight source %s recovered", key)
+            self._merge(combined, endpoint, result)
+            if key in combined:
+                self.fresh_sources.add(key)
+                self.stale_sources.discard(key)
+            return
+
+        error = result if isinstance(result, SharesightApiError) else None
+        if optional:
+            self._note_optional_failure(cooldown, error)
+        elif not self._in_lockout():
+            self._log_failure(f"source:{cooldown}", "Sharesight source %s unavailable", key)
+        previous = self._carry_forward.get(key)
+        if previous and time.monotonic() - previous[1] <= MAX_CARRY_FORWARD_AGE.total_seconds():
+            self.stale_sources.add(key)
+            return
+        if not error or error.is_retryable or error.is_rate_limited or error.is_lockout:
+            if optional:
+                if endpoint.refresh_every > 1:
+                    self._optional_retry_keys.add(cooldown)
+            else:
+                self._slow_retry_keys.add(key)
+
+    async def _async_collect_additional(
+        self,
+        combined: dict[str, Any],
+        today: date,
+        access_token: str,
+        *,
+        force: bool,
+        include_periods: bool,
+        defer: Callable[[Endpoint], None] | None = None,
+    ) -> None:
+        """Run slow reports and optional reads independently, under the shared gate."""
+        bounds = (self.start_financial_year, self.end_financial_year)
+        all_slow = (
+            force
+            or self._poll_count % SLOW_PERIOD_REFRESH_EVERY == 0
+            or self._slow_window_fy_bounds != bounds
+        )
+        slow = self._slow_endpoints(today)
+        self._slow_retry_keys.intersection_update(ep.key for ep in slow)
+        windows = [ep for ep in slow if all_slow or ep.key in self._slow_retry_keys]
+        if include_periods:
+            windows = [ep for ep in self._required_endpoints(today) if ep.key] + windows
+        optional = self._optional_endpoints(today)
+        active = [ep for ep in optional if self._optional_due(ep, force)]
+        _LOGGER.debug(
+            "Requesting %s performance and %s optional Sharesight reads", len(windows), len(active)
+        )
+
+        async def read_batch(batch: list[Endpoint], *, optional: bool = True) -> None:
+            for endpoint, result in await self._gather(batch, access_token):
+                self._consume_source(combined, endpoint, result, optional=optional)
+
+        async def read_cash() -> None:
+            # On an ordinary poll cached membership is already available.
+            # Never wait for a full trade history before fetching cash rows.
+            await read_batch([ep for ep in active if ep.key == "cash_accounts_v2"])
+            await self._fetch_cash_transactions(combined, access_token)
+
+        async def read_benchmark() -> None:
+            await read_batch([ep for ep in active if ep.key is None])
+            # Use only a current, non-expired benchmark. Never retain an old
+            # chart after a change of reference instrument or its removal.
+            benchmark = combined.get("benchmark")
+            if "benchmark" not in combined:
+                previous = self._carry_forward.get("benchmark")
+                if (
+                    previous
+                    and time.monotonic() - previous[1] <= MAX_CARRY_FORWARD_AGE.total_seconds()
+                ):
+                    benchmark = previous[0]
+            comparison = reports.comparison_endpoint(
+                self.entry, self.portfolio_id, today, benchmark
+            )
+            previous_comparison = reports.comparison_endpoint(
+                self.entry, self.portfolio_id, today, (self.data or {}).get("benchmark")
+            )
+            changed = comparison != previous_comparison
+            if changed or comparison is None:
+                self._discard_sources(("comparison_chart",))
+            if comparison and self._optional_due(
+                comparison, force or changed or "benchmark" in combined
+            ):
+                if defer:
+                    defer(comparison)
+                else:
+                    await read_batch([comparison])
+
+        others = [ep for ep in active if ep.key not in (None, "cash_accounts_v2")]
+        if defer:
+            for ep in others:
+                if ep.key == "broker_report":
+                    defer(ep)
+            others = [ep for ep in others if ep.key != "broker_report"]
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(read_batch(windows, optional=False))
+                group.create_task(read_cash())
+                group.create_task(read_benchmark())
+                group.create_task(read_batch(others))
+        except ExceptionGroup as err:
+            # HTTP and scope failures are already individual results. If an
+            # unexpected adapter error cancels siblings, keep the validated
+            # portfolio and retry supplemental sources on the next poll.
+            self._slow_window_fy_bounds = None
+            self._log_failure(
+                "enrichment",
+                "Sharesight supplemental reads interrupted (%s)",
+                type(err.exceptions[0]).__name__,
+            )
+            self.stale_sources.update(set(self._carry_forward) - combined.keys())
+        else:
+            if all_slow:
+                self._slow_window_fy_bounds = bounds
+            self._log_recovery("enrichment", "Sharesight background sources recovered")
+        self._replay_missing(combined)
+        self.stale_sources.intersection_update(combined)
 
     def _remember_raw_response(self, key: str, payload: Any) -> None:
         """Keep an immutable diagnostic copy of a successful source response."""
@@ -1559,128 +1875,91 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         if endpoint.key:
             merge_dicts(combined, {endpoint.key: payload})
             self._remember(endpoint.key, payload)
-        elif isinstance(payload, dict):
-            merge_dicts(combined, payload)
-            # Un-keyed V3 responses namespace themselves; remember the parts
-            # that carry real data so they can be carried forward too.
-            for name in ("report", "portfolios", "benchmark"):
-                if name in payload:
-                    self._remember(name, payload[name])
+        elif isinstance(payload, dict) and raw_key in payload:
+            # An unkeyed benchmark or list response must never overwrite the
+            # separately validated combined report with an unrelated field.
+            combined[raw_key] = payload[raw_key]
+            self._remember(raw_key, payload[raw_key])
 
     async def _fetch_cash_transactions(self, combined: dict[str, Any], access_token: str) -> None:
-        """Fetch each cash account's transactions, tolerating a parked account.
-
-        Each account has its own snapshot, so one failed account retains its
-        rows while the others continue updating. Writing an empty list merely
-        because an endpoint is parked would publish $0 contributions and a
-        bogus net-investment gain, so no aggregate is emitted until at least
-        one account has supplied a valid list.
-        """
-        if not hasattr(self, "_cash_transactions_by_account"):
-            # Compatibility for unit tests and a coordinator instance restored
-            # across a hot reload while this release is being developed.
-            self._cash_transactions_by_account = {}
-
-        cash_accounts_fresh = "cash_accounts_v2" in combined
-        cash_accounts_data = combined.get("cash_accounts_v2") or self.data.get("cash_accounts_v2")
-        accounts = (
-            cash_accounts_data.get("cash_accounts") or []
-            if isinstance(cash_accounts_data, dict)
-            else []
-        )
-
-        work: list[tuple[int, Endpoint]] = []
-        active_account_ids: set[int] = set()
-        for account in accounts:
-            if not isinstance(account, dict):
-                continue
-            raw_account_id = account.get("id")
-            if raw_account_id is None or str(account.get("portfolio_id")) != str(self.portfolio_id):
-                continue
-            try:
-                account_id = int(raw_account_id)
-            except TypeError, ValueError:
-                continue
-            active_account_ids.add(account_id)
-            if self._cash_tx_on_cooldown(account_id):
-                continue
-            work.append(
-                (
-                    account_id,
-                    Endpoint(
-                        "v2",
-                        f"cash_accounts/{account_id}/cash_account_transactions.json",
-                        None,
-                        None,
-                    ),
-                )
-            )
-
-        if cash_accounts_fresh:
-            for account_id in set(self._cash_transactions_by_account) - active_account_ids:
-                del self._cash_transactions_by_account[account_id]
-
-        if not work:
-            if self._cash_transactions_by_account and active_account_ids <= set(
-                self._cash_transactions_by_account
-            ):
-                transactions = [
-                    row
-                    for account_id in sorted(self._cash_transactions_by_account)
-                    for row in self._cash_transactions_by_account[account_id]
-                ]
-                payload = {"cash_account_transactions": transactions}
-                combined["cash_account_transactions"] = payload
-                self._remember_raw_response("cash_account_transactions", payload)
-                self._remember("cash_account_transactions", payload)
-            elif "cash_account_transactions" not in combined:
-                cached = self.data.get("cash_account_transactions")
-                if cached is not None:
-                    combined["cash_account_transactions"] = cached
+        """Combine rows only when membership and every member's snapshot are in date."""
+        now = time.monotonic()
+        max_age = MAX_CARRY_FORWARD_AGE.total_seconds()
+        membership = combined.get("cash_accounts_v2")
+        if membership is None:
+            previous = self._carry_forward.get("cash_accounts_v2")
+            if previous is not None and now - previous[1] <= max_age:
+                membership = previous[0]
+        # Each component has its own expiry. The general replay path must never
+        # restore an aggregate after one account expires or membership changes.
+        self._carry_forward.pop("cash_account_transactions", None)
+        accounts = membership.get("cash_accounts") if isinstance(membership, dict) else None
+        if not isinstance(accounts, list):
             return
-
-        results = await asyncio.gather(
-            *(self._call(endpoint, access_token) for _, endpoint in work),
-            return_exceptions=True,
-        )
-        for (account_id, endpoint), result in zip(work, results, strict=True):
-            if isinstance(result, BaseException):
-                detail = (
-                    result.detail
-                    if isinstance(result, SharesightApiError)
-                    else f"endpoint={endpoint}, error={result}"
-                )
-                _LOGGER.debug("Cash-account transactions unavailable: %s", detail)
-                self._note_cash_tx_failure(account_id)
+        currencies: dict[int, str | None] = {}
+        for account in accounts:
+            if not isinstance(account, dict) or account.get("portfolio_id") is None:
+                return
+            if str(account["portfolio_id"]) != str(self.portfolio_id):
                 continue
+            raw_id = account.get("id")
+            if type(raw_id) not in (int, str) or not str(raw_id).strip().isdecimal():
+                return
+            try:
+                account_id = int(raw_id)
+            except ValueError:
+                return
+            if account_id <= 0:
+                return
+            currencies[account_id] = analytics.record_currency_code(account)
+
+        if not hasattr(self, "_cash_transactions_by_account"):
+            self._cash_transactions_by_account = {}
+        snapshots = self._cash_transactions_by_account
+        for account_id in snapshots.keys() - currencies.keys():
+            del snapshots[account_id]
+        for account_id in self._cash_tx_account_cooldowns.keys() - currencies.keys():
+            del self._cash_tx_account_cooldowns[account_id]
+        work = {
+            account_id: Endpoint("v2", f"cash_accounts/{account_id}/cash_account_transactions.json")
+            for account_id in currencies
+            if not self._cash_tx_on_cooldown(account_id)
+        }
+        incomplete = len(work) != len(currencies) or "cash_accounts_v2" in self.stale_sources
+        results = await self._gather(work.values(), access_token)
+        for account_id, (_endpoint, result) in zip(work, results, strict=True):
             rows = result.get("cash_account_transactions") if isinstance(result, dict) else None
-            if not isinstance(rows, list):
-                _LOGGER.debug(
-                    "Cash-account transactions returned an invalid payload: endpoint=%s",
-                    endpoint,
-                )
-                self._note_cash_tx_failure(account_id)
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                incomplete = True
+                _LOGGER.debug("Cash-account transactions unavailable")
+                if not self._in_lockout():
+                    self._note_cash_tx_failure(account_id)
                 continue
             self._note_cash_tx_success(account_id)
-            self._cash_transactions_by_account[account_id] = [
-                row for row in rows if isinstance(row, dict)
-            ]
+            normalised = []
+            for row in rows:
+                transaction = {**row, "cash_account_id": account_id}
+                if currencies[account_id] and not analytics.record_currency_code(transaction):
+                    transaction["currency_code"] = currencies[account_id]
+                normalised.append(transaction)
+            snapshots[account_id] = (normalised, time.monotonic())
 
-        complete_snapshot = active_account_ids <= set(self._cash_transactions_by_account)
-        if self._cash_transactions_by_account and complete_snapshot:
-            transactions = [
-                row
-                for account_id in sorted(self._cash_transactions_by_account)
-                for row in self._cash_transactions_by_account[account_id]
-            ]
-            payload = {"cash_account_transactions": transactions}
-            combined["cash_account_transactions"] = payload
-            self._remember_raw_response("cash_account_transactions", payload)
-            self._remember("cash_account_transactions", payload)
-        elif "cash_account_transactions" not in combined:
-            cached = self.data.get("cash_account_transactions")
-            if cached is not None:
-                combined["cash_account_transactions"] = cached
+        now = time.monotonic()
+        if any(aid not in snapshots or now - snapshots[aid][1] > max_age for aid in currencies):
+            return
+        payload = {
+            "cash_account_transactions": [
+                row for aid in sorted(currencies) for row in snapshots[aid][0]
+            ],
+            "has_cash_accounts": bool(currencies),
+        }
+        combined["cash_account_transactions"] = payload
+        if incomplete:
+            self.stale_sources.add("cash_account_transactions")
+        else:
+            self.fresh_sources.add("cash_account_transactions")
+            self.stale_sources.discard("cash_account_transactions")
+        self._remember_raw_response("cash_account_transactions", payload)
 
     # ------------------------------------------------------------------
     # Post-processing
@@ -1690,6 +1969,9 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         """Normalise the merged payload and derive everything computable."""
         if self._portfolio_detail:
             combined["portfolio_detail"] = self._portfolio_detail
+        if "trades" in combined:
+            combined["trades"] = analytics.filtered_trades(combined["trades"])
+        reports.add_optional_reports(combined, self.portfolio_id, today)
 
         # An extended window clamped to inception is the portfolio's whole
         # life, which the all-time report already holds; serve it from there
@@ -1710,13 +1992,31 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             report = {}
 
         raw_report_holdings = report.get("holdings")
-        holdings_field_valid = isinstance(raw_report_holdings, list)
+        holdings_field_valid = self._valid_holdings_snapshot(raw_report_holdings)
+        holdings_have_ids = holdings_field_valid and self._valid_holdings_snapshot(
+            raw_report_holdings, require_ids=True
+        )
+        if holdings_field_valid and not holdings_have_ids:
+            known_symbols = {
+                analytics.holding_symbol(row)
+                for row in (self.data.get("holdings") or {}).get("holdings", [])
+                if row.get("holding_id") is not None or row.get("id") is not None
+            }
+            # A truncated row for a previously identified holding would mint a
+            # second device and temporarily detach the original holding's sensors.
+            holdings_field_valid = not any(
+                row.get("holding_id") in (None, "")
+                and row.get("id") in (None, "")
+                and analytics.holding_symbol(row) in known_symbols
+                for row in raw_report_holdings
+            )
         report_holdings = self._open_positions(raw_report_holdings) if holdings_field_valid else []
         if holdings_field_valid:
             report["holdings"] = report_holdings
 
         self._dedupe_named(report, "sub_totals", "group_name")
-        self._dedupe_named(report, "cash_accounts", "name")
+        if isinstance(cash_accounts := report.get("cash_accounts"), list):
+            report["cash_accounts"] = analytics.deduplicate_cash_accounts(cash_accounts)
 
         # The report's holdings list is richer than the standalone /holdings
         # endpoint's (which carries no quantity or value at all), so it is the
@@ -1731,27 +2031,36 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             combined["holdings"] = self.data["holdings"]
         else:
             combined["holdings"] = {"holdings": [], "value": 0}
+        if not holdings_field_valid:
+            # All consumers (including dynamic entity discovery) must see the
+            # same last usable list. The original source is kept in raw_responses.
+            report["holdings"] = combined["holdings"]["holdings"]
 
         holdings_list = combined["holdings"].get("holdings") or []
         held_symbols = {
-            symbol for holding in holdings_list if (symbol := analytics.holding_symbol(holding))
+            key for holding in holdings_list if (key := analytics.holding_identity(holding))
         }
 
         # --- Income ----------------------------------------------------
         payouts_data = combined.get("payouts")
-        payouts = payouts_data.get("payouts") or [] if isinstance(payouts_data, dict) else []
+        payout_rows = payouts_data.get("payouts") if isinstance(payouts_data, dict) else None
+        complete_payouts = isinstance(payout_rows, list) and all(
+            isinstance(payout, dict) for payout in payout_rows
+        )
         payouts = [
             payout
-            for payout in payouts
-            if isinstance(payout, dict)
-            and str(payout.get("state") or payout.get("status") or "").lower() != "rejected"
+            for payout in (payout_rows if complete_payouts else [])
+            if str(payout.get("state") or payout.get("status") or "").lower() != "rejected"
         ]
 
         income_report: dict[str, Any] = {
             "payouts": payouts,
-            "payouts_available": isinstance(payouts_data, dict),
+            "payouts_available": complete_payouts,
         }
         currency = self._portfolio_currency_for(combined)
+        combined["contributions"] = analytics.build_contributions_summary(
+            combined.get("cash_account_transactions"), currency
+        )
         # Preserve a failed/malformed feed as unknown, an empty successful feed
         # as zero, and foreign amounts without a rate as unknown. The combined
         # report excludes sold holdings and is not a substitute for this total.
@@ -1759,25 +2068,33 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             analytics.monetary_amount_details(payout, payout.get("amount"), currency)["amount"]
             for payout in payouts
         ]
-        complete_payouts = isinstance(payouts_data, dict) and isinstance(
-            payouts_data.get("payouts"), list
-        )
         income_report["total_income"] = (
             round(sum(amounts), 2)
             if complete_payouts and all(amount is not None for amount in amounts)
             else None
         )
 
-        upcoming_data = combined.get("upcoming_payouts")
-        upcoming = upcoming_data.get("payouts") or [] if isinstance(upcoming_data, dict) else []
-        income_report["upcoming_payouts"] = [
-            payout
-            for payout in upcoming
-            if isinstance(payout, dict)
-            and str(payout.get("state") or payout.get("status") or "").lower() != "rejected"
-        ]
-        income_report["upcoming_payouts_available"] = isinstance(upcoming_data, dict)
+        by_ex_date = self._forward_payout_rows(combined.get("upcoming_payouts"))
+        by_pay_date = self._forward_payout_rows(combined.get("upcoming_payments"))
+        unique_payouts = {
+            self._upcoming_key(row): row for row in (by_ex_date or []) + (by_pay_date or [])
+        }
+        income_report["upcoming_payouts"] = list(unique_payouts.values())
+        income_report["upcoming_ex_dates_available"] = by_ex_date is not None
+        income_report["upcoming_payments_available"] = by_pay_date is not None
+        income_report["upcoming_payouts_complete"] = (
+            by_ex_date is not None and by_pay_date is not None
+        )
+        income_report["upcoming_payouts_available"] = (
+            by_ex_date is not None or by_pay_date is not None
+        )
         combined["income_report"] = income_report
+        if "custom_investments" in combined:
+            maturities = reports.investment_maturities(
+                combined["custom_investments"], self.portfolio_id
+            )
+            if "maturities" in maturities:
+                combined["investment_maturities"] = maturities["maturities"]
 
         # --- Diversity -------------------------------------------------
         combined["diversity"] = self._build_diversity(combined, report)
@@ -1787,7 +2104,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             self._build_activity_events(
                 combined,
                 today,
-                holdings_snapshot_valid=holdings_field_valid,
+                holdings_snapshot_valid=holdings_have_ids,
             )
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as err:
             _LOGGER.debug("Sharesight activity diff failed: %s", err)
@@ -1801,7 +2118,13 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         # Resolve against the payload being built, not ``self.data`` from the
         # previous poll. Report-currency changes then affect every derivation
         # and entity unit in the same update.
-        combined["holding_income"] = analytics.build_holding_income(payouts, holdings_list, today)
+        combined["holding_income"] = (
+            analytics.build_holding_income(
+                payouts, holdings_list, today, portfolio_currency=currency
+            )
+            if complete_payouts
+            else {}
+        )
         combined["holding_trades"] = analytics.build_holding_trades(
             (combined.get("trades") or {}).get("trades") or [],
             holdings_list,
@@ -1824,23 +2147,28 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             instrument_lookup,
             report,
             today,
-            combined.get("holding_income"),
+            combined["holding_income"] if complete_payouts else None,
             currency,
         )
         if "value_series" in combined:
             combined["value_trend"] = analytics.build_value_trend(combined["value_series"])
             combined["value_analytics"] = analytics.build_value_analytics(combined["value_series"])
-        combined["label_allocation"] = analytics.build_label_allocation(holdings_list)
+        combined["label_allocation"] = analytics.build_label_allocation(
+            holdings_list, portfolio_value=report.get("value")
+        )
         combined["cgt_analytics"] = analytics.build_cgt_analytics(
             combined.get("capital_gains"), combined.get("unrealised_cgt")
         )
 
         forecast = analytics.build_income_forecast(
-            income_report.get("upcoming_payouts"),
-            combined.get("holding_income") or {},
+            income_report["upcoming_payouts"]
+            if income_report["upcoming_payouts_complete"]
+            else None,
+            combined["holding_income"] if complete_payouts else None,
             report.get("value"),
             today,
             held_symbols,
+            portfolio_currency=currency,
         )
         for key, value in forecast.items():
             income_report.setdefault(key, value)
@@ -1939,15 +2267,32 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         return tuple(str(record.get(field)) for field in fallback_fields)
 
     @staticmethod
+    def _forward_payout_rows(payload: Any) -> list[dict[str, Any]] | None:
+        """Preserve a missing forward source separately from an empty result."""
+        rows = payload.get("payouts") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return None
+        return [
+            row
+            for row in rows
+            if str(row.get("state") or row.get("status") or "").lower() != "rejected"
+        ]
+
+    @staticmethod
     def _upcoming_key(payout: dict[str, Any]) -> Any:
         """De-duplication key for an announced (id-less) payout."""
         payout_id = payout.get("id")
         if payout_id is not None:
             return f"id:{payout_id}"
+        owner = payout.get("holding_id") or (payout.get("market"), payout.get("symbol"))
+        if company_event := payout.get("company_event_id"):
+            return (owner, company_event)
         return (
-            str(payout.get("symbol")),
-            str(analytics.payout_ex_date(payout)),
+            owner,
+            analytics.payout_ex_date(payout),
+            analytics.payout_pay_date(payout),
             str(payout.get("amount")),
+            analytics.record_currency_code(payout),
         )
 
     @staticmethod
@@ -1984,18 +2329,27 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         holdings_list = (combined_dict.get("holdings") or {}).get("holdings") or []
         income_report = combined_dict.get("income_report") or {}
         payouts = income_report.get("payouts") or []
-        upcoming = income_report.get("upcoming_payouts") or []
 
         trades_source = combined_dict.get("trades")
         trades_valid = isinstance(trades_source, dict) and isinstance(
             trades_source.get("trades"), list
         )
-        trades = trades_source["trades"] if trades_valid else []
+        trades = (
+            [
+                trade
+                for trade in trades_source["trades"]
+                if isinstance(trade, dict)
+                and (
+                    str(trade["state"]).lower() == "confirmed"
+                    if trade.get("state") is not None
+                    else trade.get("confirmed") is True
+                )
+            ]
+            if trades_valid
+            else []
+        )
 
         payouts_valid = bool(income_report.get("payouts_available")) and isinstance(payouts, list)
-        upcoming_valid = bool(income_report.get("upcoming_payouts_available")) and isinstance(
-            upcoming, list
-        )
 
         cash_source = combined_dict.get("cash_account_transactions")
         cash_valid = isinstance(cash_source, dict) and isinstance(
@@ -2006,17 +2360,26 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
 
         id_to_symbol: dict[str, str] = {}
         holding_id_to_currency: dict[str, str] = {}
-        symbol_to_value: dict[str, Any] = {}
-        current_symbols: set[str] = set()
+        current_holdings: dict[str, dict[str, Any]] = {}
         for holding in holdings_list:
             if not isinstance(holding, dict):
                 continue
             symbol = analytics.holding_symbol(holding)
             if not symbol:
                 continue
-            current_symbols.add(symbol)
-            symbol_to_value[symbol] = holding.get("value")
-            holding_id = holding.get("id")
+            identity = analytics.holding_identity(holding)
+            if identity is None:
+                continue
+            holding_id = holding.get("holding_id")
+            if holding_id is None:
+                holding_id = holding.get("id")
+            current_holdings[identity] = {
+                "symbol": symbol,
+                "holding_id": holding_id,
+                "market": analytics.holding_market(holding),
+                "value": holding.get("value"),
+                "currency": portfolio_currency,
+            }
             if holding_id is not None:
                 id_to_symbol[str(holding_id)] = symbol
                 if currency := analytics.holding_currency(holding):
@@ -2039,13 +2402,16 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                 return id_to_symbol.get(str(holding_id))
             return None
 
-        one_day = combined_dict.get("one-day") or {}
+        one_day = combined_dict.get("one-day")
         daily_close_date = None
-        if isinstance(one_day, dict):
-            daily_close_date = (
-                one_day.get("end_date") or one_day.get("date") or one_day.get("as_at")
-            )
-        daily_close_date = str(daily_close_date)[:10] if daily_close_date else today.isoformat()
+        if isinstance(one_day, dict) and all(
+            analytics._f(one_day.get(field)) is not None
+            for field in ("value", "total_gain", "total_gain_percent")
+        ):
+            raw_date = one_day.get("end_date") or one_day.get("date") or one_day.get("as_at")
+            report_day = dt_util.parse_date(str(raw_date)[:10])
+            if report_day is not None and report_day <= today:
+                daily_close_date = report_day.isoformat()
 
         def _trade_key(trade: dict[str, Any]) -> Any:
             return self._activity_key(trade, "symbol", "transaction_date", "quantity")
@@ -2163,13 +2529,13 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         payouts_ready = _source_ready(
             "payouts", payouts_valid, payouts, self._seen_payout_ids, _payout_key
         )
-        upcoming_ready = _source_ready(
-            "upcoming_payouts",
-            upcoming_valid,
-            upcoming,
-            self._seen_upcoming_ids,
-            self._upcoming_key,
-        )
+        upcoming = []
+        for source in ("upcoming_payouts", "upcoming_payments"):
+            rows = self._forward_payout_rows(combined_dict.get(source))
+            if rows is not None and _source_ready(
+                source, True, rows, self._seen_upcoming_ids, self._upcoming_key
+            ):
+                upcoming.extend(rows)
         cash_ready = _source_ready(
             "cash_account_transactions",
             cash_valid,
@@ -2180,7 +2546,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
 
         if not self._activity_seeded:
             if holdings_snapshot_valid:
-                self._seen_holding_symbols = set(current_symbols)
+                self._previous_holdings = current_holdings
                 self._holdings_snapshot_seeded = True
             self._seen_daily_close_date = daily_close_date
             self._activity_seeded = True
@@ -2205,19 +2571,19 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
             limit: int,
         ) -> None:
             """Emit up to ``limit`` unseen records, marking only those seen."""
-            fresh: list[tuple[Any, dict[str, Any]]] = []
+            fresh: list[dict[str, Any]] = []
             for record in records:
                 if not isinstance(record, dict):
                     continue
                 key = key_of(record)
                 if key in seen:
                     continue
-                fresh.append((key, compact(record)))
-            if not fresh:
-                return
-            events[event_type] = [payload for _, payload in fresh[:limit]]
-            for key, _ in fresh[:limit]:
+                fresh.append(compact(record))
                 seen.add(key)
+                if len(fresh) >= limit:
+                    break
+            if fresh:
+                events[event_type] = fresh
 
         if trades_ready:
             _stage(
@@ -2237,7 +2603,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                 lambda payout: _payout_event(payout, announced=False),
                 cap,
             )
-        if upcoming_ready:
+        if upcoming:
             _stage(
                 "dividend_announced",
                 upcoming,
@@ -2261,30 +2627,24 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         # malformed list is carried forward by _post_process and must not be
         # mistaken for every holding closing at once.
         if holdings_snapshot_valid and getattr(self, "_holdings_snapshot_seeded", False):
-            opened = current_symbols - self._seen_holding_symbols
-            closed = self._seen_holding_symbols - current_symbols
-            if opened:
-                events["holding_opened"] = [
-                    {
-                        "symbol": symbol,
-                        "value": symbol_to_value.get(symbol),
-                        "currency": portfolio_currency,
-                    }
-                    for symbol in sorted(opened)
-                ][:cap]
-            if closed:
-                events["holding_closed"] = [{"symbol": symbol} for symbol in sorted(closed)][:cap]
-            self._seen_holding_symbols = set(current_symbols)
-        elif holdings_snapshot_valid:
-            # If activity was first seeded from a partial report, silently
-            # establish the holdings baseline on the first valid snapshot.
-            self._seen_holding_symbols = set(current_symbols)
+            for key in sorted(current_holdings.keys() - self._previous_holdings.keys()):
+                self._pending_holding_events["holding_opened"].append(current_holdings[key])
+            for key in sorted(self._previous_holdings.keys() - current_holdings.keys()):
+                previous = self._previous_holdings[key]
+                self._pending_holding_events["holding_closed"].append(
+                    {field: previous[field] for field in ("holding_id", "market", "symbol")}
+                )
+        if holdings_snapshot_valid:
+            self._previous_holdings = current_holdings
             self._holdings_snapshot_seeded = True
+        for event_type, pending in self._pending_holding_events.items():
+            if pending:
+                events[event_type] = [pending.popleft() for _ in range(min(cap, len(pending)))]
 
         if (
             daily_close_date
             and self._seen_daily_close_date
-            and daily_close_date != self._seen_daily_close_date
+            and daily_close_date > self._seen_daily_close_date
         ):
             events["daily_close"] = [
                 {
@@ -2297,7 +2657,10 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                     "currency": portfolio_currency,
                 }
             ]
-        self._seen_daily_close_date = daily_close_date
+        if daily_close_date and (
+            self._seen_daily_close_date is None or daily_close_date > self._seen_daily_close_date
+        ):
+            self._seen_daily_close_date = daily_close_date
 
         self._activity_seq += 1
         combined_dict["activity_events"] = events
@@ -2314,11 +2677,45 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         so an endpoint the token's scope cannot reach degrades to an
         ``{"error": ...}`` block the caller can report.
         """
+        if self._in_lockout():
+            return {"error": "Sharesight API cooldown is active", "status": 429}
         token = await self._refresh_token_with_retries()
         try:
             return await self._call(endpoint, token)
         except SharesightApiError as err:
             return {"error": err.detail, "status": err.status}
+
+    async def async_get_labels(
+        self, label: str | None = None, *, consolidated: bool | None = None
+    ) -> dict[str, Any]:
+        """Read public V3 label metadata on demand, retaining its envelope."""
+        if label is not None and (not isinstance(label, str) or not label.strip()):
+            raise ValueError("Label must be a non-empty name")
+        if label in (".", ".."):
+            # aiohttp normalizes these segments even after percent encoding.
+            raise ValueError("Label name cannot be a path navigation segment")
+        if consolidated is not None and not isinstance(consolidated, bool):
+            raise ValueError("Consolidated must be a boolean")
+
+        path = f"portfolios/{self.portfolio_id}/labels"
+        if label is not None:
+            # Names, including slashes and Unicode, identify one path segment.
+            path = f"{path}/{quote(label, safe='')}"
+        params = None
+        if consolidated is not None:
+            params = {"consolidated": "true" if consolidated else "false"}
+        response = await self._one_shot(Endpoint("v3", path, params))
+        if isinstance(response, dict):
+            if "error" in response:
+                return response
+            if label is None:
+                labels = response.get("labels")
+                if isinstance(labels, list) and all(isinstance(row, dict) for row in labels):
+                    return response
+            elif isinstance(response.get("label"), dict):
+                return response
+        # Only the documented empty list means that a portfolio has no labels.
+        return {"error": "Sharesight returned an invalid labels response"}
 
     async def async_get_value_history(self) -> Any:
         """Fetch the inception-to-today portfolio value series."""
@@ -2345,7 +2742,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
     async def async_get_instrument_price_history(
         self, instrument_id: str | int, start_date: str, end_date: str
     ) -> Any:
-        """Fetch one bounded page of instrument prices; never follow arbitrary links."""
+        """Fetch one bounded price response; never follow arbitrary links."""
         return await self._one_shot(
             Endpoint(
                 "v2",
@@ -2365,15 +2762,30 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         grouping: str | None = None,
         consolidated: bool | None = None,
         include_sales: bool | None = None,
+        custom_group_id: int | None = None,
+        labels: list[str] | None = None,
+        benchmark_code: str | None = None,
     ) -> Any:
         """Generate an on-demand performance report for an arbitrary window."""
+        if date.fromisoformat(start_date) > date.fromisoformat(end_date):
+            raise ValueError("Report end date precedes start date")
         params: dict[str, Any] = {"start_date": start_date, "end_date": end_date}
+        if labels is not None:
+            params["labels[]"] = labels
+        if benchmark_code is not None:
+            params["benchmark_code"] = benchmark_code
         if grouping:
             params["grouping"] = grouping
+        if custom_group_id is not None:
+            params["custom_group_id"] = custom_group_id
         if consolidated is not None:
             params["consolidated"] = "true" if consolidated else "false"
         if include_sales is not None:
             params["include_sales"] = "true" if include_sales else "false"
+        # V3 supports these controls; the equivalent V2 behavior is unverified.
+        requires_v3 = (
+            grouping in ("broker", "currency") or labels is not None or benchmark_code is not None
+        )
         response = await self._one_shot(
             Endpoint(
                 "v3",
@@ -2381,7 +2793,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
                 params,
                 None,
                 heavy=True,
-                fallback_version="v2",
+                fallback_version=None if requires_v3 else "v2",
             )
         )
         # Public V3 wraps the report while the documented V2 equivalent is
@@ -2390,6 +2802,42 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         if isinstance(response, dict) and isinstance(response.get("report"), dict):
             return response["report"]
         return response
+
+    async def async_get_groups(self) -> dict:
+        """List this portfolio's available custom groups."""
+        return reports.portfolio_groups(
+            await self._one_shot(Endpoint("v2", "groups.json")), self.portfolio_id
+        )
+
+    async def async_get_investment_maturities(self) -> dict:
+        """Read dated custom investments scoped to this portfolio."""
+        endpoint = Endpoint("v3", "custom_investments", {"portfolio_id": str(self.portfolio_id)})
+        return reports.investment_maturities(await self._one_shot(endpoint), self.portfolio_id)
+
+    async def async_get_performance_index(self, params: dict[str, Any]) -> dict:
+        """Fetch a dated portfolio return index, optionally including a benchmark."""
+        endpoint = Endpoint(
+            "v3", f"portfolios/{self.portfolio_id}/performance_index_chart", params, heavy=True
+        )
+        return reports.performance_index(await self._one_shot(endpoint))
+
+    async def async_get_historical_breakdown(self, report: str, params: dict[str, Any]) -> dict:
+        """Read a point-in-time valuation or diversity report, retaining the V2 envelope."""
+        if report not in ("valuation", "diversity"):
+            raise ValueError("Unknown historical report")
+        endpoint = Endpoint(
+            "v2", f"portfolios/{self.portfolio_id}/{report}.json", params, heavy=True
+        )
+        response = await self._one_shot(endpoint)
+        if isinstance(response, dict):
+            flat_rows = "holdings" if report == "valuation" else "groups"
+            if (
+                "error" in response
+                or isinstance(response.get(flat_rows), list)
+                or isinstance(response.get(f"portfolio_{report}"), dict)
+            ):
+                return response
+        return {"error": f"Sharesight returned an invalid {report} report"}
 
     async def async_get_sharechecker(self, instrument_id: Any) -> Any:
         """One-shot V3 sharechecker fetch for an instrument."""

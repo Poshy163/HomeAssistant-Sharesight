@@ -2,7 +2,7 @@
 
 On startup this fetches the full inception-to-today daily portfolio value
 series from Sharesight and imports it into the ``Portfolio value`` sensor. It
-also replays the last 30 days of risk/trend measurements from the separate,
+also replays up to 30 days of supported trends from the separate,
 detailed trailing value series, so HA history/statistics cards show useful data
 instead of only the days since the integration was installed.
 
@@ -30,14 +30,11 @@ import math
 from typing import Any
 
 from homeassistant.components.sensor import (
-    DOMAIN as SENSOR_DOMAIN,
-)
-from homeassistant.components.sensor import (
     SensorEntityCapabilityAttribute,
     SensorStateClass,
 )
 from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -48,9 +45,10 @@ from .const import (
     CONF_ACCOUNT_TYPE,
     CONF_PORTFOLIO_ID,
     DEFAULT_ACCOUNT_TYPE,
-    DOMAIN,
     portfolio_resource_id,
 )
+from .data import SharesightConfigEntry
+from .registry import async_resolve_sensor, value_sensor_unique_ids
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -204,23 +202,19 @@ def _extract_points(
     Tolerates the documented shape (``chart.data[]``) and the wrapper/example
     variants, plus ``date`` vs ``timestamp`` key naming.
     """
-    if not isinstance(response, dict) or "error" in response:
+    if isinstance(response, dict) and "error" in response:
         return []
 
-    data: Any = None
-    for container in (
-        response.get("chart"),
-        response.get("portfolio_value_data"),
-        (response.get("portfolio_value_data") or {}).get("chart")
-        if isinstance(response.get("portfolio_value_data"), dict)
-        else None,
-        response,
-    ):
-        if isinstance(container, dict) and isinstance(container.get("data"), list):
-            data = container["data"]
-            break
-    if data is None and isinstance(response.get("data"), list):
-        data = response["data"]
+    # Use the same envelopes as the live trend sensors. Keep exact timestamps
+    # until after conversion to portfolio dates and Recorder's UTC-hour buckets.
+    data = analytics.value_series_data(response)
+    if isinstance(data, dict):
+        if "error" in data:
+            return []
+        data = [
+            {"date": day, "value": value.get("value") if isinstance(value, dict) else value}
+            for day, value in data.items()
+        ]
     if not isinstance(data, list):
         return []
 
@@ -229,8 +223,10 @@ def _extract_points(
     for point in data:
         if not isinstance(point, dict):
             continue
-        raw = point.get("date") or point.get("timestamp") or point.get("on")
+        raw = point.get("date") or point.get("timestamp") or point.get("on") or point.get("as_at")
         value = point.get("value")
+        if value is None and isinstance(converted := point.get("in_portfolio_currency"), dict):
+            value = converted.get("value")
         if value is None:
             value = point.get("close")
         if raw is None or value is None or isinstance(value, bool):
@@ -267,7 +263,7 @@ def _extract_points(
 
         try:
             fval = float(value)
-        except TypeError, ValueError:
+        except TypeError, ValueError, OverflowError:
             continue
         if not math.isfinite(fval):
             continue
@@ -288,16 +284,7 @@ def _value_sensor_entity_id(hass: HomeAssistant, entry: Any, portfolio_id: Any) 
         portfolio_id,
         entry.data.get(CONF_ACCOUNT_TYPE, DEFAULT_ACCOUNT_TYPE),
     )
-    unique_id = f"{resource_id}_value_{APP_VERSION}"
-    registry = er.async_get(hass)
-    entity_id = registry.async_get_entity_id(SENSOR_DOMAIN, DOMAIN, unique_id)
-    if entity_id is None:
-        _LOGGER.debug(
-            "Portfolio value sensor (unique_id=%s) is not registered yet; "
-            "skipping the statistics backfill this time",
-            unique_id,
-        )
-    return entity_id
+    return async_resolve_sensor(hass, entry.entry_id, *value_sensor_unique_ids(resource_id))
 
 
 def _value_derived_sensor_entity_id(
@@ -313,13 +300,7 @@ def _value_derived_sensor_entity_id(
         entry.data.get(CONF_ACCOUNT_TYPE, DEFAULT_ACCOUNT_TYPE),
     )
     unique_id = f"{resource_id}_{sub_key}_{key}_{APP_VERSION}"
-    entity_id = er.async_get(hass).async_get_entity_id(SENSOR_DOMAIN, DOMAIN, unique_id)
-    if entity_id is None:
-        _LOGGER.debug(
-            "Value-derived sensor (unique_id=%s) is not registered yet; skipping its backfill",
-            unique_id,
-        )
-    return entity_id
+    return async_resolve_sensor(hass, entry.entry_id, unique_id)
 
 
 _VALUE_DERIVED_STATISTICS = (
@@ -393,212 +374,157 @@ def _historical_value_derived_points(
     return result
 
 
-async def _async_backfill_portfolio_value_statistics(
-    hass: HomeAssistant,
-    entry: Any,
-    coordinator: Any,
-) -> None:
-    """Fetch the value history and import it as long-term statistics."""
-    if "recorder" not in hass.config.components:
-        _LOGGER.debug("Recorder not loaded; skipping value-history backfill")
-        return
+async def _async_compatible_units(hass: HomeAssistant, units: dict[str, str]) -> dict[str, str]:
+    """Read metadata once per batch and never relabel an incompatible series."""
+    from homeassistant.components.recorder.models import StatisticMeanType
+    from homeassistant.components.recorder.statistics import async_list_statistic_ids
 
-    portfolio_id = entry.data.get(CONF_PORTFOLIO_ID)
-    statistic_id = _value_sensor_entity_id(hass, entry, portfolio_id)
-    if statistic_id is None:
-        return
+    if not units:
+        return {}
     try:
-        currency = coordinator.portfolio_currency
-    except (AttributeError, TypeError, ValueError) as err:
-        _LOGGER.warning(
-            "Cannot backfill %s because its report currency is unavailable: %s",
-            statistic_id,
-            err,
-        )
-        return
-
-    live_state = hass.states.get(statistic_id)
-    live_unit = (
-        live_state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) if live_state is not None else None
-    )
-    if live_unit != currency:
-        _LOGGER.warning(
-            "Not backfilling %s: live unit %r does not match report currency %r",
-            statistic_id,
-            live_unit,
-            currency,
-        )
-        return
-
-    try:
-        from homeassistant.components.recorder.models import StatisticData
-        from homeassistant.components.recorder.statistics import (
-            async_import_statistics,
-            async_list_statistic_ids,
-            statistics_during_period,
-        )
-    except ImportError:
-        _LOGGER.debug("Recorder statistics API unavailable; skipping backfill")
-        return
-
-    # HA 2025.x replaced the metadata's ``has_mean`` bool with a ``mean_type``
-    # enum; ``has_mean`` is deprecated and removed in 2026.11.  Prefer
-    # ``mean_type`` where available and fall back for older cores.
-    try:
-        from homeassistant.components.recorder.models import StatisticMeanType
-    except ImportError:
-        StatisticMeanType = None
-
-    intended_mean_type = StatisticMeanType.ARITHMETIC if StatisticMeanType is not None else None
-    try:
-        existing_metadata = await async_list_statistic_ids(hass, {statistic_id})
+        existing_rows = await async_list_statistic_ids(hass, set(units))
     except (HomeAssistantError, RuntimeError, TypeError, ValueError) as err:
-        _LOGGER.warning(
-            "Cannot inspect existing recorder metadata for %s; skipping "
-            "backfill without changing history: %s",
-            statistic_id,
-            err,
-        )
-        return
-    if existing_metadata:
-        existing = next(
-            (item for item in existing_metadata if item.get("statistic_id") == statistic_id),
-            None,
-        )
-        if existing is not None:
-            existing_mean_type = existing.get("mean_type")
-            if existing_mean_type is None and existing.get("has_mean"):
-                existing_mean_type = intended_mean_type
-            metadata_matches = (
-                existing.get("source") == "recorder"
-                and existing.get("statistics_unit_of_measurement") == currency
-                and existing.get("unit_class") is None
-                and existing.get("has_sum") is False
-                and (intended_mean_type is None or existing_mean_type == intended_mean_type)
+        _LOGGER.warning("Cannot check Sharesight recorder metadata, skipping backfill: %s", err)
+        return {}
+    existing_by_id = {row["statistic_id"]: row for row in existing_rows}
+    compatible: dict[str, str] = {}
+    for statistic_id, unit in units.items():
+        existing = existing_by_id.get(statistic_id)
+        if existing is not None and not (
+            existing.get("source") == "recorder"
+            and existing.get("statistics_unit_of_measurement") == unit
+            and existing.get("unit_class") == _measurement_unit_class(unit)
+            and existing.get("has_sum") is False
+            and existing.get("mean_type") == StatisticMeanType.ARITHMETIC
+        ):
+            _LOGGER.warning(
+                "Skipping Sharesight backfill for %s because Recorder metadata differs from "
+                "the live measurement contract. Existing history was left unchanged",
+                statistic_id,
             )
-            if not metadata_matches:
-                _LOGGER.warning(
-                    "Not backfilling %s because existing recorder metadata "
-                    "(%r, mean=%r, sum=%r) does not match the live contract "
-                    "(%r, mean=%r, sum=False); historical values were not relabelled",
-                    statistic_id,
-                    existing.get("statistics_unit_of_measurement"),
-                    existing_mean_type,
-                    existing.get("has_sum"),
-                    currency,
-                    intended_mean_type,
-                )
-                return
-
-    try:
-        response = await coordinator.async_get_value_history()
-    except Exception as err:
-        _LOGGER.debug("Portfolio value history fetch failed, skipping backfill: %s", err)
-        return
-
-    if isinstance(response, dict) and "error" in response:
-        _LOGGER.debug(
-            "Portfolio value history endpoint unavailable (%s); skipping "
-            "long-term statistics backfill",
-            response.get("error"),
-        )
-        return
-
-    points = _extract_points(response, coordinator.portfolio_start_of_day)
-    if not points:
-        _LOGGER.debug("No portfolio value history points returned; nothing to backfill")
-        return
-
-    # Compare in the portfolio timezone used to anchor date-only source data.
-    # HA's timezone can differ from the portfolio's reporting timezone.
-    try:
-        today = coordinator.current_date
-        portfolio_timezone = coordinator.portfolio_start_of_day(today).tzinfo
-    except AttributeError, TypeError, ValueError:
-        _LOGGER.debug("Portfolio-value history context unavailable; skipping backfill")
-        return
-
-    statistics_by_hour: dict[datetime, StatisticData] = {}
-    for when, value in sorted(points, key=lambda item: item[0]):
-        if when.astimezone(portfolio_timezone).date() >= today:
-            # Leave today/forward to the recorder's live compilation.
             continue
-        hour = when.replace(minute=0, second=0, microsecond=0)
-        # Some response variants repeat a day/hour.  Recorder's import API
-        # upserts one row per hour; collapse duplicates deterministically so a
-        # single queued job never contains competing values for the same key.
-        statistics_by_hour[hour] = StatisticData(start=hour, mean=value, min=value, max=value)
+        compatible[statistic_id] = unit
+    return compatible
 
-    if not statistics_by_hour:
-        _LOGGER.debug("Value history had no pre-today points to backfill")
+
+async def _async_import_missing(
+    hass: HomeAssistant,
+    units: dict[str, str],
+    series: dict[str, dict[datetime, float]],
+) -> None:
+    """Read existing hours together on Recorder's pool, then only queue gaps."""
+    from homeassistant.components.recorder import get_instance
+    from homeassistant.components.recorder.models import StatisticData, StatisticMeanType
+    from homeassistant.components.recorder.statistics import (
+        async_import_statistics,
+        statistics_during_period,
+    )
+
+    ids = {key for key in units if series.get(key)}
+    if not ids:
         return
-
-    first_hour = min(statistics_by_hour)
-    last_hour = max(statistics_by_hour)
+    first_hour = min(min(series[key]) for key in ids)
+    last_hour = max(max(series[key]) for key in ids)
     try:
-        existing_rows = await hass.async_add_executor_job(
+        existing_rows = await get_instance(hass).async_add_executor_job(
             statistics_during_period,
             hass,
             first_hour,
             last_hour + timedelta(hours=1),
-            {statistic_id},
+            ids,
             "hour",
             None,
             {"mean", "min", "max"},
         )
     except (HomeAssistantError, RuntimeError, TypeError, ValueError) as err:
-        _LOGGER.warning(
-            "Cannot inspect existing rows for %s; skipping backfill without "
-            "overwriting history: %s",
-            statistic_id,
-            err,
-        )
-        return
-    existing_hours = {
-        datetime.fromtimestamp(float(row["start"]), tz=UTC)
-        for row in existing_rows.get(statistic_id, [])
-        if row.get("start") is not None
-    }
-    statistics = [
-        statistic for hour, statistic in statistics_by_hour.items() if hour not in existing_hours
-    ]
-
-    if not statistics:
-        _LOGGER.debug(
-            "Value history had no missing pre-today points to backfill into %s",
-            statistic_id,
-        )
+        _LOGGER.warning("Cannot inspect existing Sharesight rows, skipping backfill: %s", err)
         return
 
-    metadata: dict[str, Any] = {
-        "has_sum": False,
-        "name": None,
-        "source": "recorder",
-        "statistic_id": statistic_id,
-        "unit_of_measurement": currency,
-        # Currency is not a convertible physical unit, so it has no unit class.
-        # None matches what the recorder derives for the live sensor and
-        # satisfies HA 2025.x+ which requires the key (removed-if-absent 2026.11).
-        "unit_class": None,
-    }
-    if StatisticMeanType is not None:
-        metadata["mean_type"] = StatisticMeanType.ARITHMETIC
-    else:
-        metadata["has_mean"] = True
+    for statistic_id in sorted(ids):
+        unit = units[statistic_id]
+        # The provider request and database query can span an entity rename,
+        # disable, or change of reporting currency. Never write to the old ID.
+        state = hass.states.get(statistic_id)
+        if state is None or state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) != unit:
+            continue
+        try:
+            existing_hours = {
+                datetime.fromtimestamp(float(row["start"]), tz=UTC)
+                for row in existing_rows.get(statistic_id, [])
+            }
+        except (KeyError, TypeError, ValueError, OverflowError, OSError) as err:
+            _LOGGER.warning("Cannot verify recorded hours for %s, skipping: %s", statistic_id, err)
+            continue
+        rows = [
+            StatisticData(start=hour, mean=value, min=value, max=value)
+            for hour, value in sorted(series[statistic_id].items())
+            if hour not in existing_hours
+        ]
+        if not rows:
+            continue
+        try:
+            async_import_statistics(
+                hass,
+                {
+                    "has_sum": False,
+                    "mean_type": StatisticMeanType.ARITHMETIC,
+                    "name": None,
+                    "source": "recorder",
+                    "statistic_id": statistic_id,
+                    "unit_class": _measurement_unit_class(unit),
+                    "unit_of_measurement": unit,
+                },
+                rows,
+            )
+        except (HomeAssistantError, TypeError, ValueError) as err:
+            _LOGGER.warning(
+                "Recorder rejected the Sharesight backfill for %s: %s", statistic_id, err
+            )
+            continue
+        _LOGGER.info("Queued %s historical points for %s", len(rows), statistic_id)
+
+
+async def _async_backfill_portfolio_value_statistics(
+    hass: HomeAssistant,
+    entry: Any,
+    coordinator: Any,
+) -> None:
+    """Backfill portfolio value only after checking live and recorded currency."""
+    if "recorder" not in hass.config.components:
+        return
+
+    statistic_id = _value_sensor_entity_id(hass, entry, entry.data.get(CONF_PORTFOLIO_ID))
+    if statistic_id is None:
+        return
     try:
-        async_import_statistics(hass, metadata, statistics)
-    except (HomeAssistantError, TypeError, ValueError) as err:
-        _LOGGER.warning(
-            "Recorder rejected the Sharesight value backfill for %s: %s",
-            statistic_id,
-            err,
-        )
+        currency = coordinator.portfolio_currency
+    except (AttributeError, TypeError, ValueError) as err:
+        _LOGGER.warning("Cannot determine the reporting currency for %s: %s", statistic_id, err)
         return
-    _LOGGER.info(
-        "Backfilled %s long-term statistics points into %s",
-        len(statistics),
-        statistic_id,
-    )
+    state = hass.states.get(statistic_id)
+    if not currency or state is None or state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) != currency:
+        return
+    units = await _async_compatible_units(hass, {statistic_id: currency})
+    if not units:
+        return
+
+    try:
+        response = await coordinator.async_get_value_history()
+    except Exception as err:
+        _LOGGER.debug("Portfolio value history unavailable: %s", type(err).__name__)
+        return
+    points = _extract_points(response, coordinator.portfolio_start_of_day)
+    if not points:
+        return
+    today = coordinator.current_date
+    portfolio_timezone = coordinator.portfolio_start_of_day(today).tzinfo
+    # Last observation per hour wins. Never replace today's live values.
+    series = {
+        when.replace(minute=0, second=0, microsecond=0): value
+        for when, value in sorted(points, key=lambda item: item[0])
+        if when.astimezone(portfolio_timezone).date() < today
+    }
+    await _async_import_missing(hass, units, {statistic_id: series})
 
 
 async def async_backfill_value_derived_statistics(
@@ -606,164 +532,40 @@ async def async_backfill_value_derived_statistics(
     entry: Any,
     coordinator: Any,
 ) -> None:
-    """Backfill the other 30-day risk and value-trend measurement sensors.
-
-    The source is the coordinator's detailed trailing value-series response,
-    never the possibly thinned inception history used for direct portfolio
-    values. This deliberately excludes snapshot-only holdings, allocation,
-    fundamentals, tax and watchlist metrics: replaying their present values
-    into earlier dates would create false history.
-    """
+    """Backfill supported trends from the detailed recent series in one batch."""
     if "recorder" not in hass.config.components:
         return
-
-    try:
-        from homeassistant.components.recorder.models import StatisticData
-        from homeassistant.components.recorder.statistics import (
-            async_import_statistics,
-            async_list_statistic_ids,
-            statistics_during_period,
-        )
-    except ImportError:
+    recent_series = (getattr(coordinator, "data", None) or {}).get("value_series")
+    if not recent_series:
         return
-    try:
-        from homeassistant.components.recorder.models import StatisticMeanType
-    except ImportError:
-        StatisticMeanType = None
-
-    try:
-        today = coordinator.current_date
-        portfolio_timezone = coordinator.portfolio_start_of_day(today).tzinfo
-    except AttributeError, TypeError, ValueError:
-        _LOGGER.debug("Value-derived history context unavailable; skipping backfill")
-        return
-    coordinator_data = getattr(coordinator, "data", {})
-    recent_series = (
-        coordinator_data.get("value_series") if isinstance(coordinator_data, dict) else None
-    )
+    today = coordinator.current_date
+    portfolio_timezone = coordinator.portfolio_start_of_day(today).tzinfo
     points = _extract_points(recent_series, coordinator.portfolio_start_of_day)
     if not points:
         return
     metric_points = _historical_value_derived_points(points, portfolio_timezone, today)
     portfolio_id = entry.data.get(CONF_PORTFOLIO_ID)
-    intended_mean_type = StatisticMeanType.ARITHMETIC if StatisticMeanType is not None else None
-
-    for sub_key, key in _VALUE_DERIVED_STATISTICS:
+    units: dict[str, str] = {}
+    series: dict[str, dict[datetime, float]] = {}
+    for (sub_key, key), values in metric_points.items():
+        if not values:
+            continue
         statistic_id = _value_derived_sensor_entity_id(hass, entry, portfolio_id, sub_key, key)
-        if statistic_id is None:
+        if statistic_id is None or (state := hass.states.get(statistic_id)) is None:
             continue
-        live_state = hass.states.get(statistic_id)
-        if live_state is None:
-            _LOGGER.debug("Skipping %s because its live state is unavailable", statistic_id)
+        unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+        if (
+            unit != "%"
+            or state.attributes.get(SensorEntityCapabilityAttribute.STATE_CLASS)
+            != SensorStateClass.MEASUREMENT
+        ):
             continue
-        live_unit = live_state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
-        live_state_class = live_state.attributes.get(SensorEntityCapabilityAttribute.STATE_CLASS)
-        if not isinstance(live_unit, str) or live_state_class != SensorStateClass.MEASUREMENT:
-            _LOGGER.warning(
-                "Not backfilling %s because its live measurement contract is incomplete",
-                statistic_id,
-            )
-            continue
-        expected_unit_class = _measurement_unit_class(live_unit)
-
-        statistics_by_hour: dict[datetime, StatisticData] = {}
-        for when, value in metric_points[(sub_key, key)]:
-            hour = when.replace(minute=0, second=0, microsecond=0)
-            statistics_by_hour[hour] = StatisticData(start=hour, mean=value, min=value, max=value)
-        if not statistics_by_hour:
-            continue
-
-        try:
-            existing_metadata = await async_list_statistic_ids(hass, {statistic_id})
-        except (HomeAssistantError, RuntimeError, TypeError, ValueError) as err:
-            _LOGGER.warning(
-                "Cannot inspect existing recorder metadata for %s; skipping backfill: %s",
-                statistic_id,
-                err,
-            )
-            continue
-        existing = next(
-            (item for item in existing_metadata if item.get("statistic_id") == statistic_id),
-            None,
-        )
-        if existing is not None:
-            existing_mean_type = existing.get("mean_type")
-            if existing_mean_type is None and existing.get("has_mean"):
-                existing_mean_type = intended_mean_type
-            metadata_matches = (
-                existing.get("source") == "recorder"
-                and existing.get("statistics_unit_of_measurement") == live_unit
-                and existing.get("unit_class") == expected_unit_class
-                and existing.get("has_sum") is False
-                and (intended_mean_type is None or existing_mean_type == intended_mean_type)
-            )
-            if not metadata_matches:
-                _LOGGER.warning(
-                    "Not backfilling %s because existing recorder metadata does not "
-                    "match its live measurement contract",
-                    statistic_id,
-                )
-                continue
-
-        first_hour = min(statistics_by_hour)
-        last_hour = max(statistics_by_hour)
-        try:
-            existing_rows = await hass.async_add_executor_job(
-                statistics_during_period,
-                hass,
-                first_hour,
-                last_hour + timedelta(hours=1),
-                {statistic_id},
-                "hour",
-                None,
-                {"mean", "min", "max"},
-            )
-        except (HomeAssistantError, RuntimeError, TypeError, ValueError) as err:
-            _LOGGER.warning(
-                "Cannot inspect existing rows for %s; skipping backfill: %s",
-                statistic_id,
-                err,
-            )
-            continue
-        existing_hours = {
-            datetime.fromtimestamp(float(row["start"]), tz=UTC)
-            for row in existing_rows.get(statistic_id, [])
-            if row.get("start") is not None
+        units[statistic_id] = unit
+        series[statistic_id] = {
+            when.replace(minute=0, second=0, microsecond=0): value for when, value in values
         }
-        statistics = [
-            statistic
-            for hour, statistic in statistics_by_hour.items()
-            if hour not in existing_hours
-        ]
-        if not statistics:
-            continue
-
-        metadata: dict[str, Any] = {
-            "has_sum": False,
-            "name": None,
-            "source": "recorder",
-            "statistic_id": statistic_id,
-            "unit_of_measurement": live_unit,
-            "unit_class": expected_unit_class,
-        }
-        if StatisticMeanType is not None:
-            metadata["mean_type"] = StatisticMeanType.ARITHMETIC
-        else:
-            metadata["has_mean"] = True
-        try:
-            async_import_statistics(hass, metadata, statistics)
-        except (HomeAssistantError, TypeError, ValueError) as err:
-            _LOGGER.warning(
-                "Recorder rejected the Sharesight value-derived backfill for %s: %s",
-                statistic_id,
-                err,
-            )
-            continue
-        _LOGGER.info(
-            "Backfilled %s 30-day value-derived statistics points into %s",
-            len(statistics),
-            statistic_id,
-        )
+    compatible = await _async_compatible_units(hass, units)
+    await _async_import_missing(hass, compatible, series)
 
 
 async def async_backfill_value_statistics(
@@ -771,17 +573,36 @@ async def async_backfill_value_statistics(
     entry: Any,
     coordinator: Any,
 ) -> None:
-    """Backfill direct value rows, then independently replay derived metrics.
+    """Import direct values, then recent trends even if history is not entitled."""
+    await _async_backfill_portfolio_value_statistics(hass, entry, coordinator)
+    await async_backfill_value_derived_statistics(hass, entry, coordinator)
 
-    The historic endpoint is optional and can be unavailable to ordinary API
-    credentials. Derived measurements use the detailed value series already
-    held by the coordinator, so they retain their useful recent history even
-    if fetching the older direct portfolio-value series fails. Cancellation
-    skips the derived pass entirely, so unload cannot queue recorder writes.
-    """
-    try:
-        await _async_backfill_portfolio_value_statistics(hass, entry, coordinator)
-    except asyncio.CancelledError:
-        raise
-    else:
-        await async_backfill_value_derived_statistics(hass, entry, coordinator)
+
+@callback
+def async_schedule_value_statistics(
+    hass: HomeAssistant,
+    entry: SharesightConfigEntry,
+    coordinator: Any,
+    *,
+    manual: bool = False,
+) -> asyncio.Task[None]:
+    """Share one history request and Recorder import between startup and the button."""
+    runtime = entry.runtime_data
+    running = runtime.backfill_task
+    if running is not None and not running.done():
+        return running
+
+    task = entry.async_create_background_task(
+        hass,
+        async_backfill_value_statistics(hass, entry, coordinator),
+        "sharesight_lts_rebuild" if manual else "sharesight_lts_backfill",
+    )
+    runtime.backfill_task = task
+
+    @callback
+    def clear_task(done: asyncio.Task[None]) -> None:
+        if runtime.backfill_task is done:
+            runtime.backfill_task = None
+
+    task.add_done_callback(clear_task)
+    return task

@@ -7,11 +7,13 @@ import json
 from homeassistant.components.diagnostics import REDACTED
 from homeassistant.core import HomeAssistant
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.sharesight.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+
+from .conftest import wait_for_reports
+from .plugin import MockConfigEntry
 
 pytestmark = pytest.mark.usefixtures("mock_api", "credential")
 
@@ -19,7 +21,7 @@ pytestmark = pytest.mark.usefixtures("mock_api", "credential")
 async def _diagnostics(hass: HomeAssistant, entry: MockConfigEntry) -> dict:
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await wait_for_reports(hass, entry)
     return await async_get_config_entry_diagnostics(hass, entry)
 
 
@@ -118,7 +120,7 @@ async def test_diagnostics_redact_identifiers_in_runtime_keys(
     """Endpoint and cache bookkeeping embeds portfolio IDs in mapping keys."""
     mock_config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
-    await hass.async_block_till_done()
+    await wait_for_reports(hass, mock_config_entry)
     coordinator = mock_config_entry.runtime_data.coordinator
     coordinator._optional_endpoint_cooldowns = {
         f"v3/portfolios/{coordinator.portfolio_id}/performance#report": {"next_retry": 10**20}

@@ -4,12 +4,18 @@ from __future__ import annotations
 
 from functools import partial
 import logging
+import math
+from time import monotonic
 from typing import Any
 
-import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    ImplementationUnavailableError,
+    UnknownImplementationError,
+)
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -19,6 +25,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 from SharesightAPI.SharesightAPI import SharesightAPI
 
+from . import analytics
 from .api import SharesightRequestGate
 from .application_credentials import account_type_context
 from .const import (
@@ -27,6 +34,7 @@ from .const import (
     API_URL_BASE,
     CONF_ACCOUNT_TYPE,
     CONF_AUTO_REMOVE_STALE_DEVICES,
+    CONF_ENABLE_EXTENDED_PERFORMANCE,
     CONF_ENABLE_HOLDING_ENTITIES,
     CONF_ENABLE_LTS_BACKFILL,
     CONF_PORTFOLIO_ID,
@@ -38,20 +46,17 @@ from .const import (
     PLATFORMS,
     STALE_DEVICE_POLL_CONFIRMATIONS,
     TOKEN_URL,
+    issue_entry_scope,
     portfolio_resource_id,
 )
-from .coordinator import (
-    OAuth2TokenRequestError,
-    OAuth2TokenRequestReauthError,
-    SharesightCoordinator,
-    oauth_response_requires_reauth,
-)
+from .coordinator import SharesightCoordinator
 from .data import SharesightConfigEntry, SharesightRuntimeData
 from .icons import async_load_entity_icons
+from .opening_values import async_track_openings
 from .services import async_setup_services
 from .statistics_import import (
-    async_backfill_value_statistics,
     async_migrate_statistics_metadata,
+    async_schedule_value_statistics,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,10 +100,9 @@ def _migrate_developer_registry_identity(
 
     device_registry = dr.async_get(hass)
     for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
-        # If a historical collision already attached both standard and
-        # developer entries to one device, leave it for the entity platform to
-        # split; changing the shared identifier would steal the standard device.
-        if set(device.config_entries) != {entry.entry_id}:
+        # Devices now belong to one config entry. Never rewrite a synthesized
+        # composite or another entry's device while migrating old identifiers.
+        if device.is_composite_device or device.config_entry_id != entry.entry_id:
             continue
         changed = False
         identifiers: set[tuple[str, str]] = set()
@@ -176,7 +180,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     what they were really using, and the user can add a fresh developer entry
     with a developer credential.
     """
-    if entry.version > 3 or (entry.version == 3 and getattr(entry, "minor_version", 1) >= 2):
+    if entry.version > 3 or (entry.version == 3 and entry.minor_version >= 3):
         # HA never calls this for a newer entry than the handler supports, but
         # be explicit rather than silently rewriting a future schema.
         return True
@@ -207,22 +211,26 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
 
     options = dict(entry.options)
-    # Before 3.2, holding entities were implicitly enabled. Preserve that
-    # setting for upgraded entries that never stored an explicit preference.
+    # Both families were enabled by default through 3.2. Existing dashboards
+    # keep their entities even if the user never opened the options form.
     options.setdefault(CONF_ENABLE_HOLDING_ENTITIES, True)
+    options.setdefault(CONF_ENABLE_EXTENDED_PERFORMANCE, True)
+    if entry.version < 3 or entry.minor_version < 2:
+        _enable_integration_disabled_entities(hass, entry)
 
     hass.config_entries.async_update_entry(
         entry,
         data=data,
         options=options,
         version=3,
-        minor_version=2,
+        minor_version=3,
     )
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -> bool:
     """Set up Sharesight from a config entry."""
+    started = monotonic()
     account_type = entry.data.get(CONF_ACCOUNT_TYPE, DEFAULT_ACCOUNT_TYPE)
 
     # Implementations are rebuilt on every async_get_implementations() call
@@ -246,11 +254,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -
             implementation = await config_entry_oauth2_flow.async_get_config_entry_implementation(
                 hass, entry
             )
-        except (ValueError, KeyError) as err:
-            # The credential the entry was created against has been deleted.
-            # Retriable rather than fatal: the user may be re-adding it. Also
-            # surface an actionable Repairs item; SETUP_RETRY alone is easy to
-            # miss and cannot explain which deployment needs a credential.
+        except ImplementationUnavailableError, UnknownImplementationError:
+            # Keep the account-specific Repairs guidance, while preserving
+            # HA's translated exception and its retry versus reauth decision.
             ir.async_create_issue(
                 hass,
                 DOMAIN,
@@ -263,39 +269,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -
                 severity=ir.IssueSeverity.ERROR,
                 translation_key="missing_application_credential",
                 translation_placeholders={"account_type": account_type},
+                **issue_entry_scope(entry.entry_id),
             )
-            raise ConfigEntryNotReady(
-                f"Sharesight {account_type} account credential is unavailable",
-                translation_domain=DOMAIN,
-                translation_key="credential_unavailable",
-                translation_placeholders={"account_type": account_type},
-            ) from err
+            raise
 
     ir.async_delete_issue(hass, DOMAIN, _credential_issue_id(entry))
 
     oauth_session = config_entry_oauth2_flow.OAuth2Session(hass, entry, implementation)
-    try:
-        await oauth_session.async_ensure_token_valid()
-    except OAuth2TokenRequestReauthError as err:
-        # A 4xx from the token endpoint: the grant is gone for good, so prompt
-        # for reauth instead of retrying forever.
-        raise ConfigEntryAuthFailed(f"Sharesight rejected the stored credentials: {err}") from err
-    except (OAuth2TokenRequestError, aiohttp.ClientResponseError) as err:
-        if oauth_response_requires_reauth(err):
-            raise ConfigEntryAuthFailed(
-                f"Sharesight rejected the stored credentials: {err}"
-            ) from err
-        raise ConfigEntryNotReady(f"Could not reach the Sharesight token endpoint: {err}") from err
-    except (
-        aiohttp.ClientError,
-        OSError,
-        TimeoutError,
-    ) as err:
-        # Anything transient — Sharesight 5xx, DNS not up yet at boot — has to
-        # be retriable.  Left unguarded this raised straight out of setup and
-        # parked the entry in SETUP_ERROR with no retry and no reauth prompt.
-        raise ConfigEntryNotReady(f"Could not reach the Sharesight token endpoint: {err}") from err
-
     portfolio_id = entry.data[CONF_PORTFOLIO_ID]
     edge = account_type == ACCOUNT_DEVELOPER
     resource_id = portfolio_resource_id(portfolio_id, account_type)
@@ -329,6 +309,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -
     )
     gate_key = (account_type, str(entry.data.get("auth_implementation", "default")))
     request_gate = request_gates.setdefault(gate_key, SharesightRequestGate())
+    if (remaining := request_gate.lockout_until - monotonic()) > 0:
+        # Older supported Core versions do not accept a setup retry delay.
+        delay = min(86400, math.ceil(remaining))
+        retry = {"retry_after": delay} if hasattr(ConfigEntryNotReady, "retry_after") else {}
+        raise ConfigEntryNotReady(
+            translation_domain=DOMAIN,
+            translation_key="api_lockout",
+            translation_placeholders={"seconds": str(delay)},
+            **retry,
+        )
+    await oauth_session.async_ensure_token_valid()
 
     local_coordinator = SharesightCoordinator(
         hass,
@@ -338,7 +329,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -
         oauth_session=oauth_session,
         request_gate=request_gate,
     )
+    local_coordinator.startup_pending = True
+    local_coordinator.startup_timings["authentication"] = round(monotonic() - started, 3)
     await local_coordinator.async_config_entry_first_refresh()
+    platforms_started = monotonic()
 
     # runtime-data (Bronze): store per-entry state on the entry itself.
     # Assigned BEFORE async_forward_entry_setups so every platform's
@@ -352,17 +346,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -
         edge=account_type == ACCOUNT_DEVELOPER,
         market_sensors=[],
         cash_sensors=[],
-        holding_sensors=[],
     )
 
     _LAST_OPTIONS[entry.entry_id] = dict(entry.options)
     entry.async_on_unload(entry.add_update_listener(update_listener))
 
     # Register the portfolio hub device up front so the nested device tree is
-    # deterministic. Sub-devices nest under it via DeviceInfo.via_device, but HA
-    # resolves via_device only when the referencing device is created and never
-    # backfills a link to a hub registered later. Platforms are set up
-    # concurrently, so a sub-device (Account, Watchlist, ...) can otherwise
+    # deterministic. Sub-devices link to it via DeviceInfo.via_device_id.
+    # Platforms are set up concurrently, so a sub-device can otherwise
     # register before the sensor platform builds the hub — leaving it unnested
     # and logging a spurious "non existing via_device" warning. Name/model/URL
     # mirror the "portfolio" device the sensor/button/event/binary_sensor
@@ -386,12 +377,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -
     # attributes.icon from its very first state write (see icons.py).
     local_coordinator.entity_icons = await async_load_entity_icons(hass)
 
-    _enable_integration_disabled_entities(hass, entry)
+    # Attach before entities so a fresh poll reuses validated dates on the first write.
+    async_track_openings(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    # Update recorder metadata for statistics contracts that changed without
-    # deleting their history. This is idempotent and queues no statistic rows.
-    await async_migrate_statistics_metadata(hass, entry)
+    local_coordinator.startup_timings["platform_setup"] = round(monotonic() - platforms_started, 3)
 
     # Auto-remove devices for sold holdings / exited markets / closed cash
     # accounts (opt-in).  Registered after the platforms so the first prune
@@ -407,16 +396,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: SharesightConfigEntry) -
         # the count immediately rather than a full interval later.
         _async_prune_stale_devices(hass, entry)
 
-    # Backfill the portfolio-value long-term statistics from inception once at
-    # startup (opt-out via options).  Runs in the background so it never blocks
-    # setup, and is idempotent so re-running on restart is safe.
-    if entry.options.get(CONF_ENABLE_LTS_BACKFILL, DEFAULT_ENABLE_LTS_BACKFILL):
-        entry.async_create_background_task(
-            hass,
-            async_backfill_value_statistics(hass, entry, local_coordinator),
-            "sharesight_lts_backfill",
-        )
+    async def finish_startup() -> None:
+        """Load deferred sources first so the trend import sees its complete series."""
+        await local_coordinator.async_finish_startup()
+        local_coordinator.startup_timings["ready"] = round(monotonic() - started, 3)
+        await async_migrate_statistics_metadata(hass, entry)
+        if entry.options.get(CONF_ENABLE_LTS_BACKFILL, DEFAULT_ENABLE_LTS_BACKFILL):
+            async_schedule_value_statistics(hass, entry, local_coordinator)
 
+    local_coordinator.startup_timings["setup"] = round(monotonic() - started, 3)
+    entry.async_create_background_task(hass, finish_startup(), "sharesight_startup")
     return True
 
 
@@ -533,14 +522,18 @@ def _live_item_names(data: Any) -> dict[str, set[str]] | None:
             if isinstance(market, dict)
         },
         "cash_": {
-            cash.get("name", "Unknown Cash Account")
+            key
             for cash in report.get("cash_accounts", [])
             if isinstance(cash, dict)
+            for key in (analytics.cash_identity(cash), cash.get("name"))
+            if isinstance(key, str) and key
         },
         "holding_": {
-            symbol
+            key
             for holding in holdings_list
-            if isinstance(holding, dict) and (symbol := _get_holding_symbol(holding))
+            if isinstance(holding, dict)
+            for key in (analytics.holding_identity(holding), _get_holding_symbol(holding))
+            if key
         },
     }
 
@@ -563,7 +556,7 @@ def _stale_item(
     stale_item: tuple[str, str] | None = None
     for domain, identifier in device_entry.identifiers:
         if domain != DOMAIN:
-            continue
+            return None
         if not identifier.startswith(prefix):
             # Foreign / malformed identifier under our domain — keep it.
             return None
@@ -608,6 +601,20 @@ def _is_retired_legacy_device(device_entry: dr.DeviceEntry, prefix: str) -> bool
 
 
 @callback
+def _release_device_sensors(runtime_data, prefix: str, family: str, item: str) -> None:
+    """Release exactly the sensor registry and discovery keys owned by this device."""
+    claims = runtime_data.device_sensor_claims.pop(f"{prefix}{family}{item}", {})
+    runtime_data.claimed_sensor_unique_ids.difference_update(claims)
+    names = set(claims.values())
+    runtime_data.created_unique_ids.difference_update(names)
+    if family == "holding_":
+        runtime_data.discovered_holdings.discard(item)
+    else:
+        created = runtime_data.cash_sensors if family == "cash_" else runtime_data.market_sensors
+        created[:] = [name for name in created if name not in names]
+
+
+@callback
 def _async_prune_stale_devices(hass: HomeAssistant, entry: SharesightConfigEntry) -> None:
     """Delete per-item devices whose item has left the portfolio (opt-in).
 
@@ -623,8 +630,13 @@ def _async_prune_stale_devices(hass: HomeAssistant, entry: SharesightConfigEntry
     if runtime_data is None:
         return
     coordinator = runtime_data.coordinator
-    if not coordinator.last_update_success:
+    if (
+        not coordinator.last_update_success
+        or coordinator.is_degraded
+        or runtime_data.last_prune_poll == coordinator._poll_count
+    ):
         return
+    runtime_data.last_prune_poll = coordinator._poll_count
     live = _live_item_names(coordinator.data)
     if live is None:
         return
@@ -637,11 +649,16 @@ def _async_prune_stale_devices(hass: HomeAssistant, entry: SharesightConfigEntry
     strikes = runtime_data.stale_device_strikes
     device_registry = dr.async_get(hass)
     for device_entry in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
+        if device_entry.is_composite_device or device_entry.config_entry_id != entry.entry_id:
+            continue
         stale = _stale_item(device_entry, prefix, live, require_evidence=True)
         if stale is None:
             strikes.pop(device_entry.id, None)
             continue
 
+        family, item = stale
+        if family not in coordinator.fresh_device_families:
+            continue
         polls = strikes.get(device_entry.id, 0) + 1
         if polls < STALE_DEVICE_POLL_CONFIRMATIONS:
             strikes[device_entry.id] = polls
@@ -654,7 +671,6 @@ def _async_prune_stale_devices(hass: HomeAssistant, entry: SharesightConfigEntry
             continue
 
         strikes.pop(device_entry.id, None)
-        _family, item = stale
         _LOGGER.info(
             "Removing Sharesight device '%s': %s has been absent from portfolio "
             "%s for %s consecutive updates",
@@ -666,15 +682,8 @@ def _async_prune_stale_devices(hass: HomeAssistant, entry: SharesightConfigEntry
         # Drop the item's entity names from the platform's "already created"
         # guards, so buying back in recreates its entities on the next poll
         # instead of waiting for a restart.
-        for created in (
-            runtime_data.holding_sensors,
-            runtime_data.market_sensors,
-            runtime_data.cash_sensors,
-        ):
-            dropped = [name for name in created if str(name).startswith(f"{item} ")]
-            created[:] = [name for name in created if name not in dropped]
-            runtime_data.created_unique_ids.difference_update(dropped)
-        device_registry.async_update_device(device_entry.id, remove_config_entry_id=entry.entry_id)
+        device_registry.async_remove_device(device_entry.id)
+        _release_device_sensors(runtime_data, prefix, family, item)
 
 
 async def async_remove_config_entry_device(
@@ -703,6 +712,8 @@ async def async_remove_config_entry_device(
     retry once data is back.
     """
     runtime_data = getattr(config_entry, "runtime_data", None)
+    if device_entry.is_composite_device or device_entry.config_entry_id != config_entry.entry_id:
+        return False
     portfolio_id = config_entry.data.get(CONF_PORTFOLIO_ID)
     coordinator = runtime_data.coordinator if runtime_data is not None else None
     live = _live_item_names(coordinator.data if coordinator is not None else None)
@@ -714,15 +725,16 @@ async def async_remove_config_entry_device(
     if _is_retired_legacy_device(device_entry, prefix):
         return True
 
-    if live is None:
+    if (
+        live is None
+        or coordinator is None
+        or not coordinator.last_update_success
+        or coordinator.is_degraded
+    ):
         return False
 
-    return (
-        _stale_item(
-            device_entry,
-            prefix,
-            live,
-            require_evidence=False,
-        )
-        is not None
-    )
+    stale = _stale_item(device_entry, prefix, live, require_evidence=False)
+    if stale is None or stale[0] not in coordinator.fresh_device_families:
+        return False
+    _release_device_sensors(runtime_data, prefix, *stale)
+    return True

@@ -16,13 +16,22 @@ concurrency:
 jobs:
   validate:
     runs-on: "ubuntu-latest"
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
       - name: HACS validation
         uses: "hacs/action@main"
         with:
           category: "integration"
-          ignore: brands
-      - name: Hassfest validation
-        uses: "home-assistant/actions/hassfest@master"
+      # Use the official validator and dependencies from the tested Core release.
+      - name: Check out hassfest sources
+        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          repository: home-assistant/core
+          ref: 9bb855bb1b7c3ac0427c71e3f6a77af9b6a27dcd # 2026.12.2
+          path: .hassfest-core
+          persist-credentials: false
+      - name: Build and run hassfest
+        run: |
+          docker build --file .hassfest-core/script/hassfest/docker/Dockerfile --tag sharesight-hassfest .hassfest-core
+          docker run --rm --volume "${GITHUB_WORKSPACE}:/github/workspace:ro" sharesight-hassfest

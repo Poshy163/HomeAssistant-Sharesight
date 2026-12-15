@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
-from typing import Any
+from typing import Any, override
 
 import aiohttp
 from homeassistant.config_entries import (
     SOURCE_REAUTH,
     ConfigEntry,
     ConfigFlowResult,
+    FlowType,
     OptionsFlow,
 )
 from homeassistant.core import callback
@@ -26,15 +28,21 @@ from .const import (
     API_URL_BASE,
     CONF_ACCOUNT_TYPE,
     CONF_AUTO_REMOVE_STALE_DEVICES,
+    CONF_ENABLE_BROKER_ALLOCATION,
+    CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY,
     CONF_ENABLE_EXTENDED_PERFORMANCE,
     CONF_ENABLE_HOLDING_ENTITIES,
+    CONF_ENABLE_INDEX_COMPARISON,
     CONF_ENABLE_LTS_BACKFILL,
     CONF_PORTFOLIO_ID,
     CONF_SCAN_INTERVAL,
     DEFAULT_ACCOUNT_TYPE,
     DEFAULT_AUTO_REMOVE_STALE_DEVICES,
+    DEFAULT_ENABLE_BROKER_ALLOCATION,
+    DEFAULT_ENABLE_CUSTOM_INVESTMENT_MATURITY,
     DEFAULT_ENABLE_EXTENDED_PERFORMANCE,
     DEFAULT_ENABLE_HOLDING_ENTITIES,
+    DEFAULT_ENABLE_INDEX_COMPARISON,
     DEFAULT_ENABLE_LTS_BACKFILL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -50,7 +58,7 @@ class SharesightConfigFlow(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, d
     """Handle the Sharesight config flow."""
 
     VERSION = 3
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
     DOMAIN = DOMAIN
 
     def __init__(self) -> None:
@@ -62,6 +70,26 @@ class SharesightConfigFlow(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, d
     @property
     def logger(self) -> logging.Logger:
         return _LOGGER
+
+    @callback
+    @override
+    def async_abort(
+        self,
+        *,
+        reason: str,
+        description_placeholders: Mapping[str, str] | None = None,
+        translation_domain: str | None = None,
+        next_flow: tuple[FlowType, str] | None = None,
+    ) -> ConfigFlowResult:
+        """Keep account-type mismatch guidance while core translates shared reasons."""
+        if reason == "oauth_unauthorized" and translation_domain is None:
+            translation_domain = DOMAIN
+        return super().async_abort(
+            reason=reason,
+            description_placeholders=description_placeholders,
+            translation_domain=translation_domain,
+            next_flow=next_flow,
+        )
 
     @staticmethod
     @callback
@@ -126,7 +154,9 @@ class SharesightConfigFlow(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, d
             if not isinstance(response, dict):
                 return None
 
-            portfolios_list = response.get("portfolios", []) or []
+            portfolios_list = response.get("portfolios")
+            if not isinstance(portfolios_list, list):
+                return None
             # Shape only.  The full payload carries the account holder's
             # legal name, user id, tax entity type and trader status for
             # every portfolio on the account - and debug logging is on
@@ -137,10 +167,11 @@ class SharesightConfigFlow(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, d
             )
             result: dict[str, str] = {}
             for p in portfolios_list:
-                pid = str(p.get("id", ""))
+                if not isinstance(p, dict) or p.get("id") in (None, ""):
+                    return None
+                pid = str(p["id"])
                 pname = p.get("name", f"Portfolio {pid}")
-                if pid:
-                    result[pid] = f"{pname} ({pid})"
+                result[pid] = f"{pname} ({pid})"
             return result
         except (SharesightApiError, aiohttp.ClientError, OSError, ValueError) as err:
             _LOGGER.warning("Failed to fetch portfolio list: %s", err)
@@ -215,7 +246,6 @@ class SharesightConfigFlow(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, d
             result = self.async_update_and_abort(
                 reauth_entry,
                 data_updates=self._oauth_data,
-                reason="reauth_successful",
             )
             # A setup-failed entry has no update listener, while a loaded
             # entry's listener deliberately ignores token-only changes. Reload
@@ -292,12 +322,6 @@ class SharesightConfigFlow(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, d
         self._account_type = reauth_entry.data.get(CONF_ACCOUNT_TYPE, DEFAULT_ACCOUNT_TYPE)
         return await self.async_step_reauth_confirm()
 
-    async def async_step_reconfigure(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Portfolio selection is immutable because it is the registry identity."""
-        return self.async_abort(reason="portfolio_identity_immutable")
-
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -369,6 +393,25 @@ class SharesightOptionsFlow(OptionsFlow):
                 vol.Required(
                     CONF_ENABLE_EXTENDED_PERFORMANCE,
                     default=current_extended,
+                ): bool,
+                vol.Required(
+                    CONF_ENABLE_BROKER_ALLOCATION,
+                    default=self.config_entry.options.get(
+                        CONF_ENABLE_BROKER_ALLOCATION, DEFAULT_ENABLE_BROKER_ALLOCATION
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_ENABLE_INDEX_COMPARISON,
+                    default=self.config_entry.options.get(
+                        CONF_ENABLE_INDEX_COMPARISON, DEFAULT_ENABLE_INDEX_COMPARISON
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY,
+                    default=self.config_entry.options.get(
+                        CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY,
+                        DEFAULT_ENABLE_CUSTOM_INVESTMENT_MATURITY,
+                    ),
                 ): bool,
             }
         )

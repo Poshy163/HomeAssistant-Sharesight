@@ -5,16 +5,11 @@
 > <https://portfolio.sharesight.com/api/> and the apiDoc-generated references at
 > <https://portfolio.sharesight.com/api/2/doc/index.html> and
 > <https://portfolio.sharesight.com/api/3/doc/index.html>.
-> Endpoint lists below were extracted from the live apiDoc data files
-> (`/api/2/doc/api_data.json`, `/api/3/doc/api_data.json`) and last
-> re-verified against a fresh scrape on 2026-08-31.
->
-> **Counts, deduped by `(method, url)`:** 49 unique V2 endpoints (52 named
-> operations — the tables fold Create/Confirm/Reject onto one row) and 105
-> unique V3 endpoints. Earlier revisions of this file deduped by apiDoc `name`,
-> which is *not* unique — `Connection_ConsumerList` and
-> `Connection_ConsumerShow` each cover two different URLs — and so undercounted
-> V3 by two. See §8.
+> On 19 November 2026, the official endpoint definitions listed 49 distinct V2
+> method/path pairs and 104 V3 pairs. The [October review](api-review-2026-10-22.md)
+> recorded 105 V3 pairs. Sharesight removed the internal portfolio totals
+> route from the November definitions. Every other route retained its method,
+> path and surface tag. Access depends on the OAuth application and portfolio.
 > The one-row-per-method coverage decision for every route is in
 > [endpoint-usage.md](endpoint-usage.md).
 >
@@ -41,10 +36,11 @@
 
 - **Auth:** OAuth 2.0 (authorization-code grant). Access token passed as
   `Authorization: Bearer <token>`.
-- **Token lifetime:** ~30 min (integration refreshes with a 300 s margin).
+- **Token lifetime:** 30 min; Home Assistant's OAuth session manages refresh
+  before integration requests.
 - **Transport:** HTTPS only, JSON request/response.
-- **V2** holds the bulk of endpoints. **V3** is the newer surface; Sharesight
-  recommends checking V3 first and falling back to V2. The complete V3 User
+- **V2** retains several aggregate/report routes. **V3** is the newer surface;
+  Sharesight recommends checking V3 first and falling back to V2. The complete V3 User
   API is a closed beta whose methods may change without notice, so pin its
   behaviour with tests and treat its response shapes as less stable than V2.
 - **Official apiDoc surface tags matter more than the version number.** Every
@@ -52,8 +48,9 @@
   is likely to reach it, but they are not OAuth scopes or alternate prefixes:
   - `3.0.0` / `2.0.0` — public User API surface. Still subject to account API
     enablement, holding limits and ordinary transient failures.
-  - `3.0.0-internal` — Sharesight's own web app (`/totals`, `/overview`,
-    `/reports`, `/labels`, `/currencies`, `/markets`, `/exchange_rates`).
+  - `3.0.0-internal` — Sharesight's own web app (`/overview`,
+    `/reports`, `/currencies`, `/markets`, `/exchange_rates`). Label endpoints
+    moved to the public `3.0.0` tag in the October definitions.
     Commonly unavailable to a standard token (`403`, or `406` when the
     route/version is unsupported or the account lacks capability).
   - `3.0.0-mobile` / `2.0.0-mobile` — the mobile app (`/watchlist.json`,
@@ -150,7 +147,7 @@ separate from the three polling tiers; see §2 for the cadence rationale.
 | V3 → V2 | `GET portfolios/{id}/performance` | financial-year bounds | Financial-year device |
 | V3 → V2 | `GET portfolios/{id}/performance` | trailing 30 days | Monthly device |
 | V3 → V2 | `GET portfolios/{id}/performance` | 1 Jan → today | YTD device |
-| V3 → V2 | `GET portfolios/{id}/performance` | inception → today, `include_sales=true` | **All-time including sold positions**, using public performance routes rather than internal totals |
+| V3 → V2 | `GET portfolios/{id}/performance` | inception → today, `include_sales=true` | **All-time including sold positions** through public performance |
 | V3 mobile-tagged | `GET portfolios/{id}/portfolio_value_data.json` | `start_date` = 45 days ago | Capability-gated daily value series → trend, drawdown, volatility sensors |
 | V3 → V2 | `GET portfolios/{id}/performance` | 3 m / 6 m / 1 y / 3 y / 5 y windows | Controlled by `enable_extended_performance` (default on). A window that would start on or before inception is served from the all-time report above instead of being requested a second time |
 
@@ -159,7 +156,7 @@ separate from the three polling tiers; see §2 for the cadence rationale.
 | Ver | Endpoint | Params | Purpose / notes |
 |-----|----------|--------|-----------------|
 | V2 | `GET portfolios/{id}/payouts.json` | — | Income history (inception→today) |
-| V2 | `GET portfolios/{id}/payouts.json` | today→+1 y, `use_date=ex_date` | Announced dividends → next-dividend sensors, calendar, `dividend_announced` events; rejected rows are ignored |
+| V2 | `GET portfolios/{id}/payouts.json` | today through +1 year, separate `use_date=ex_date` and `use_date=paid_on` windows | Covers upcoming ex dates and outstanding payments after the ex date. The coordinator merges overlapping payouts |
 | V2 | `GET portfolios/{id}/trades.json` | — | Trade analytics, per-holding VWAP/brokerage |
 | V2 | `GET cash_accounts.json` | — | Cash accounts; also supplies the ids for the per-account transaction calls |
 | V2 | `GET cash_accounts/{id}/cash_account_transactions.json` | — | Contributions / withdrawals |
@@ -170,6 +167,9 @@ separate from the three polling tiers; see §2 for the cadence rationale.
 | V3 mobile-tagged | `GET watchlist.json` | — | Watchlist device; capability-gated |
 | V2 | `GET portfolios/{id}/capital_gains.json` | financial-year bounds | AU only |
 | V2 | `GET portfolios/{id}/unrealised_cgt.json` | `balance_date=today` | AU only |
+| V3 | `GET custom_investments` | `portfolio_id` | Investment maturities and portfolio membership for coupon rate lookup |
+| V3 | `GET custom_investments/{instrument_id}/coupon_rates` | Portfolio-scoped instrument lookup | On-demand coupon rate action |
+| V3 | `GET portfolios/{id}/performance_index_chart` | Ungrouped, configured benchmark and aligned dates | Optional 30-day return indices and on-demand report |
 
 > **Local derivations from fetched payloads.** Market devices/allocation come
 > from the combined performance report's market-grouped `sub_totals`; sector,
@@ -181,9 +181,7 @@ separate from the three polling tiers; see §2 for the cadence rationale.
 > all computed in memory from payloads already fetched. See
 > [analytics.py](../custom_components/sharesight/analytics.py).
 
-> **On-demand (service/button only), never polled.** Each tolerates an
-> inaccessible route by
-> returning an `{"error": …}` block:
+> **On-demand actions and backfill.** The shared request budget applies to these reads.
 > - V3 `GET holdings/{id}?average_purchase_price=true&cost_base=true` — the
 >   `get_instrument_fundamentals` service. Public tier, and it returns strictly
 >   more than the two mobile-tagged `average_purchase_price.json` /
@@ -194,23 +192,44 @@ separate from the three polling tiers; see §2 for the cadence rationale.
 > - V3 → V2 `GET portfolios/{id}/performance` →
 >   `GET portfolios/{id}/performance.json` — the
 >   `generate_performance_report` service; V2 is tried only after an explicit
->   406 version rejection, and both response envelopes are normalised flat.
+>   406 version rejection for compatible groupings, and both response envelopes
+>   are normalised flat. `grouping=custom_group` requires `custom_group_id`.
+>   The integration uses V3 for broker and currency grouping, repeated `labels[]`
+>   and `benchmark_code`. On 3 December 2026, the live performance action
+>   returned broker subtotals with `grouping=broker`, including when a benchmark
+>   was requested. Other report actions have their own supported groupings.
+> - V2 `GET groups.json` supplies IDs and names for `get_groups`. Only custom
+>   groups assigned to the selected portfolio are returned.
+> - V3 `GET portfolios/{id}/performance_index_chart` supplies `get_performance_index`.
+>   The action accepts the bare example and wrapped form, and maps both `type`
+>   and `line_type` to `line_type`. Each line aligns with the returned dates.
+> - V2 `GET portfolios/{id}/valuation.json` uses `balance_date` for
+>   `get_historical_valuation`. V2 `GET portfolios/{id}/diversity.json` uses
+>   `date` for `get_historical_diversity`. The actions retain the provider envelopes.
+> - V3 `GET custom_investments?portfolio_id=…` supplies `get_investment_maturities`.
+>   The result contains known maturity dates of this portfolio's custom investments.
 > - V3 mobile-tagged `GET portfolios/{id}/portfolio_value_data.json`
 >   (inception→today) — the long-term statistics backfill.
+> - V3 mobile-tagged `GET holdings/{id}/holding_value_data.json` —
+>   `get_holding_value_history`, with bounded dates and local end-date filtering.
+> - V2 mobile-tagged `GET instruments/{id}/prices.json` —
+>   `get_instrument_price_history`, preserving the documented `instrument_prices`
+>   envelope as well as the client's `prices` spelling. The route can sample
+>   observations; it does not document cursor pagination.
+> - V3 mobile-tagged `GET portfolios/{id}/value` — `get_portfolio_value`,
+>   a fresh single balance rather than a historical series.
+> - V3 public `GET portfolios/{id}/labels` and `/labels/{label}` — `get_labels`,
+>   a collection or exact-name metadata read without additional polling.
 
 ### Deliberately not called
 
 | Endpoint | Why not |
 |----------|---------|
 | V3 `GET portfolios/{id}/holdings` | The performance report's `holdings` array is a strict superset — the standalone endpoint returns no quantity, value or gains at all. It was a wasted request on every poll |
-| V2 `GET portfolios/{id}/diversity` | Investigated, but redundant: market-grouped performance `sub_totals` already drive Top Market, while industry/sector allocation is derived from holding metadata. Removing it saves a calculation-heavy request and avoids mislabelling its default industry buckets as markets |
-| V3 `GET portfolios/{id}/totals` | Internal-tagged and not reliable for ordinary OAuth applications. The integration uses the public `include_sales=true` performance window and does not call or consume this route |
 | V3 internal `GET markets`, `GET exchange_rates` | The supplied standard token returned a permanent version rejection. Market devices/allocation already come from performance `sub_totals`, and foreign-currency exposure comes from holding currencies; no live FX-rate or market-hours entities are created |
 | V2 mobile `GET portfolios/{id}/instrument_news.json` | The advertised mobile route was rejected by the supplied token, so it is not polled and the integration does not advertise a news sensor or event |
 | V3 `GET portfolios/{id}/overview` | Internal-tagged. It uniquely exposes `sold_at_end`, but an ordinary OAuth application cannot rely on it |
-| V3 `GET portfolios/{id}/reports`, `/labels` | Internal saved-report/label metadata; the integration consumes embedded holding labels and probes only optional routes whose data it uses |
-| V3 `GET portfolios/{id}/performance_index_chart` | Public tier and genuinely useful (growth-of-10 000 vs a benchmark) — see §9 |
-| V2 `GET groups.json` | See §9; instrument prices are now available on demand through `get_instrument_price_history` |
+| V3 `GET portfolios/{id}/reports` | Internal saved-report metadata; not needed by existing HA entities |
 | `grouping=custom_group` performance reports | One heavy report per custom group on every poll, and the supplied standard token could not verify the route. Market grouping is polled; custom groups and custom periods are available on demand through the `generate_performance_report` service |
 
 ---
@@ -306,7 +325,7 @@ Full path = `https://api.sharesight.com/api/v2` + path shown.
 
 ---
 
-## 5. V3 endpoints (complete — 105 endpoints)
+## 5. V3 endpoints (complete — 104 endpoints)
 
 Full path = `https://api.sharesight.com/api/v3` + path shown.
 
@@ -324,7 +343,6 @@ Full path = `https://api.sharesight.com/api/v3` + path shown.
 |--------|------|-------------|
 | GET | `/portfolios/{id}/performance` | Performance report (heavy) |
 | GET | `/portfolios/{portfolio_id}/overview` | Overview: holdings + cash, "performance minus calculations" |
-| GET | `/portfolios/{portfolio_id}/totals` | Inception-to-date total performance |
 | GET | `/portfolios/{portfolio_id}/value` | Portfolio value **as at now** — a single balance, not a series (its only params are `consolidated`/`currency_code`). Used by the on-demand `get_portfolio_value` action; use `portfolio_value_data.json` for a series |
 | GET | `/portfolios/{portfolio_id}/benchmark.json` | Benchmark performance report |
 | GET | `/portfolios/{portfolio_id}/performance_index_chart` | Index chart data |
@@ -385,6 +403,14 @@ Full path = `https://api.sharesight.com/api/v3` + path shown.
 | PUT/DELETE | `/coupon_rates/{id}` | Update / delete coupon rate |
 
 ### Labels
+
+All six label operations now carry the public `3.0.0` tag. The integration uses
+only the two GET routes through `sharesight.get_labels`; it does not mutate
+labels. Both reads accept optional `consolidated`. A collection returns
+`labels`, and an exact-name lookup returns `label`, with transaction/link metadata
+preserved. Fields include `id`, `name`, `color`, `holding_ids` and `portfolio_ids`.
+API access still depends on application enablement. Exact `.`/`..` names require
+listing the full collection because of client URL normalization.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/portfolios/{id}/labels` | List labels |
@@ -463,8 +489,8 @@ Returns a **flat** object: `value`, `capital_gain(_percent)`,
 | `end_date` | Date | today | `YYYY-MM-DD` |
 | `consolidated` | Bool | false | consolidated view |
 | `include_sales` | Bool | false | include sold holdings |
-| `grouping` | String | market | `markets` / `industry_classification` / `sector_classification` / `investment_type` / `countries` |
-| `custom_group_id` | Int | — | group by custom group |
+| `grouping` | String | market | `market(s)`, `industry_classification(s)`, `sector_classification(s)`, `investment_type(s)`, `countries`/`country`, `portfolio`, `ungrouped`, `custom_group`; `currency` is not documented |
+| `custom_group_id` | Int | — | ID from V2 `groups.json`; use with `grouping=custom_group` |
 
 ### V3 `GET /portfolios/{id}/performance`
 Superset of V2. Extra params the integration relies on:
@@ -476,9 +502,9 @@ Superset of V2. Extra params the integration relies on:
 | `include_sales` | Bool | default false |
 | `report_combined` | Bool | **also return totals combined by instrument** (integration passes `true`) |
 | `include_limited` | Bool | **return identifying data for plan-limited holdings** (integration passes `true`) |
-| `labels` | Array | filter by label name(s), repeated param |
+| `labels` | Array | filter by exact label names using repeated `labels[]` query parameters |
 | `grouping` | String | `country`, `currency`, `custom_group`, `industry_classification`, `investment_type`, `market`, `sector_classification`, ... |
-| `custom_group_id` | Int | group by custom group |
+| `custom_group_id` | Int | ID from V2 `groups.json`; use with `grouping=custom_group` |
 | `benchmark_code` | String | e.g. `SPY.NYSE` |
 
 ### V2 `GET /portfolios/:portfolio_id/diversity.json`
@@ -531,9 +557,8 @@ Superset of V2. Extra params the integration relies on:
 | `instrument_id` | Int | (list only) forces `consolidated=false` |
 | `subscription_status` | Bool | include subscription status of expired portfolios |
 
-### V3 `GET /portfolios/{portfolio_id}/holdings`, `/user_setting`, `/totals`, `/value`, `/overview`
-- `holdings`, `user_setting`, `totals`: accept `consolidated` (bool).
-- `totals`: also `include_sales` (bool).
+### V3 `GET /portfolios/{portfolio_id}/holdings`, `/user_setting`, `/value`, `/overview`
+- `holdings` and `user_setting` accept `consolidated` (bool).
 - `value`: `consolidated` (bool), `currency_code` (string).
 - `overview`: `consolidated`, `start_date`, `grouping`, `custom_grouping_id`,
   `report_combined`, `include_sales`.
@@ -546,6 +571,8 @@ Superset of V2. Extra params the integration relies on:
 | `values_over_time` | String | `true`, or a start-date, for value series since inception |
 
 ### Pagination boundary
+
+The portfolio-filtered `GET custom_investments` collection takes only `portfolio_id` and documents `links.self`. It exposes no cursor or next page.
 
 The read endpoints used by the coordinator do not expose page or cursor
 parameters in Sharesight's current API definitions, so the integration does
@@ -582,14 +609,15 @@ assuming the first response is complete.
 - **V3 is less stable**: the V3 User API is a closed beta whose methods may
   change without notice — pin behaviour with tests and prefer V2 where a
   stable equivalent exists (the integration mixes both deliberately).
-- Grouping vocabulary differs slightly between V2 (`markets`,
-  `industry_classification`, ...) and V3 (adds `country`, `currency`,
-  `custom_group`).
+- Both performance versions document `market`, `country`, `custom_group`,
+  `portfolio`, `ungrouped` and classification groupings; V2 also documents
+  plural aliases. V3 adds `currency`, so a currency-grouped on-demand report
+  must not silently fall back to V2.
 - **`use_date` defaults are opposite between versions.** V2
   `portfolios/:id/payouts.json` defaults to `paid_on`; the V3 analogue
   `holdings/{id}/payouts` defaults to `ex_date`. The integration explicitly
-  sends `use_date=ex_date` for the forward-looking window and excludes payouts
-  whose status is `rejected`.
+  uses both payment and ex-date windows for upcoming dividends and excludes
+  rejected payouts.
 - **Portfolio dates are portfolio-local.** Request windows are derived in the
   portfolio's configured time zone and then sent as API dates; changing Home
   Assistant's host time zone must not shift financial-year or dividend
@@ -611,7 +639,6 @@ sensors.
 | `payouts[].capital_gains` | *not documented* (invented name) | **absent** | "Total Capital Gains Distributions" read it. The real fields are `discounted_capital_gains` + `non_discounted_capital_gains` |
 | `benchmark.capital_gain_percentage` | documented | returns `capital_gain_percent` | "Benchmark Capital Gain %" read the documented name and was always Unknown |
 | `benchmark.maximum_drawdown`, `.return_over_drawdown` | *not documented* | **present on every response** | Free risk metrics; now surfaced |
-| `portfolios/{id}/totals` → `percentage_annulaised` | documented (transposed letters) | example and reality both use `percentage_annualised` | Retained as an API quirk; the integration does not consume the internal totals route |
 | `markets[]` | documents `id`, `market_description`, `country_id`, `currency_id`, `allow_decimal_quantities` | returns only `code`, `tz_name`, `trading_start_time`, `trading_end_time`, plus an undocumented `source` | Not polled; market allocation uses performance `sub_totals` |
 | `cash_account_transactions[].cash_account_transaction_type.name` | documented | can be **null** on broker-synced rows | Classifying only on the type dropped real deposits; fall back to the sign of `amount` |
 | `payouts[].amount`, `.gross_amount` | in the **payout** currency | ditto — with `exchange_rate` alongside | Summing them raw across currencies produces a number in no currency at all |
@@ -646,22 +673,17 @@ fields, among others).
 
 ---
 
-## 9. Unused endpoints worth revisiting
+## 9. Other API capabilities
 
-Ordered by value, annotated with the official surface tag that predicts whether
-an ordinary token can reach them.
+The public, mobile and internal tags describe the provider surface for each capability.
 
 | Ver | Endpoint | Tier | What it would unlock |
 |-----|----------|------|----------------------|
-| V3 | `GET portfolios/{id}/performance_index_chart` | **public** | `dates` + `lines[]` where each line is `PORTFOLIO`, `BENCHMARK` or a group — a growth-of-10 000 series for an ApexCharts card, with per-market index lines included when `grouping=market`. Response caveat: the apiDoc field list wraps it in `performance_index_chart` while the example does not, and names the discriminator `type` rather than `line_type`. Parse defensively |
-| V2 | `GET instruments/{id}/prices.json` | mobile | `high`, `low`, `volume`, `last_traded_on`, `last_traded_value` — the only source of 52-week high/low and distance-from-high. Its mobile tag and one-request-per-holding cost require capability detection and per-instrument backoff. Typed in the client as `list_instrument_prices()` |
-| V2 | `GET groups.json` | public | `groups[].id` + `.custom` — the ids that make `grouping=custom_group` usable on both performance endpoints, i.e. per-custom-group performance sensors |
-| V3 | `GET holdings/{id}?values_over_time=<date>` | public | Per-holding value history, for a per-holding long-term-statistics backfill |
-| V3 | `GET portfolios/{id}/performance?benchmark_code=X.Y` | public | Returns `report.benchmark` inline, which could fold per-period excess return (1 d / 1 w / 1 m / YTD / FY vs the benchmark) into the existing period reports |
+| V3 | `GET holdings/{id}?values_over_time=<date>` | public | Alternative expansion for per-holding history. The existing action uses `holding_value_data.json`; per-holding statistics backfill remains unimplemented |
+| V3 | `GET portfolios/{id}/performance?benchmark_code=X.Y` | public | The report action accepts this control. An optional future feature could surface per-period excess return (1 d / 1 w / 1 m / YTD / FY vs the benchmark) into the existing period reports |
 | V3 | `GET watchlist.json?start_date=…` | mobile | Reframes `price.diff_*` from a one-day change to a period change. Typed in the client as `get_watchlist(start_date=…)` |
 | V3 | `GET portfolios/{id}/overview` | internal | `holdings[].sold_at_end` — Sharesight's own answer to "is this position closed?", which the integration currently infers from a dust-quantity heuristic |
 | V3 | `GET portfolios/{id}/reports` | internal | `report_tiles[].show_full_report` — an authoritative entitlement probe, instead of learning by 403 |
 | V2 | `GET currencies.json`, V3 `GET countries`, `/cryptocurrencies` | mixed | Metadata only; nothing the payloads do not already carry |
-| V3 | `GET portfolios/{id}/value` | mobile | A single point-in-time balance. **Not** a series — `portfolio_value_data.json` is the series. Typed in the client as `get_portfolio_value()` |
 | V3 | custom-investment/price/adjustment/coupon-rate writes | public | Financial-record mutations; available generically but deliberately excluded from Home Assistant |
-| V3 | connections, file imports, bulk custom prices and label writes | internal | Internal workflow/mutation surfaces; deliberately excluded |
+| V3 | connections, file imports, bulk custom prices and label writes | internal (label writes public) | Financial and workflow changes outside the integration’s read scope |

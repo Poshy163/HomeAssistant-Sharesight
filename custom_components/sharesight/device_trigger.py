@@ -25,6 +25,7 @@ from homeassistant.components.homeassistant.triggers import (
     numeric_state as numeric_state_trigger,
 )
 from homeassistant.const import (
+    ATTR_RESTORED,
     CONF_ABOVE,
     CONF_BELOW,
     CONF_DEVICE_ID,
@@ -32,6 +33,8 @@ from homeassistant.const import (
     CONF_ENTITY_ID,
     CONF_PLATFORM,
     CONF_TYPE,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
 )
 from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.helpers import (
@@ -43,10 +46,12 @@ from homeassistant.helpers import (
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.trigger import TriggerActionType, TriggerInfo
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
 import voluptuous as vol
 
 from .const import APP_VERSION, DOMAIN
 from .event import EVENT_TYPES
+from .registry import async_resolve_sensor, value_sensor_unique_ids
 
 # EventEntity surfaces the last fired type under this state attribute; kept as
 # a literal so this module has no import-order dependency on the event
@@ -108,13 +113,21 @@ def _portfolio_id_for_device(hass: HomeAssistant, device_id: str) -> str | None:
     return None
 
 
-def _numeric_target_unique_id(portfolio_id: str, trigger_type: str) -> str:
-    """unique_id of the sensor a numeric trigger watches."""
+@callback
+def _numeric_target(
+    hass: HomeAssistant, device_id: str, portfolio_id: str, trigger_type: str
+) -> str | None:
+    """Resolve the sensor adopted by this portfolio, including legacy value IDs."""
+    device = dr.async_get(hass).async_get(device_id)
+    if device is None or device.config_entry_id is None:
+        return None
     if trigger_type == TRIGGER_TYPE_PORTFOLIO_VALUE:
-        # SharesightSensor mints report/value as "{id}_value_{APP_VERSION}".
-        return f"{portfolio_id}_value_{APP_VERSION}"
-    # Daily Change Amount is an "Extension" sensor: "{id}_one-day_total_gain".
-    return f"{portfolio_id}_one-day_total_gain_{APP_VERSION}"
+        return async_resolve_sensor(
+            hass, device.config_entry_id, *value_sensor_unique_ids(portfolio_id)
+        )
+    return async_resolve_sensor(
+        hass, device.config_entry_id, f"{portfolio_id}_one-day_total_gain_{APP_VERSION}"
+    )
 
 
 async def async_get_triggers(hass: HomeAssistant, device_id: str) -> list[dict[str, str]]:
@@ -141,8 +154,7 @@ async def async_get_triggers(hass: HomeAssistant, device_id: str) -> list[dict[s
 
     # Numeric triggers only when their target sensor exists.
     for trigger_type in TRIGGER_TYPES_NUMERIC:
-        target_uid = _numeric_target_unique_id(portfolio_id, trigger_type)
-        if ent_reg.async_get_entity_id("sensor", DOMAIN, target_uid):
+        if _numeric_target(hass, device_id, portfolio_id, trigger_type):
             triggers.append(_base(trigger_type))
 
     return triggers
@@ -197,9 +209,21 @@ async def _attach_event_trigger(
     @callback
     def _handle_state_change(event) -> None:
         new_state = event.data.get("new_state")
-        if new_state is None:
+        old_state = event.data.get("old_state")
+        if (
+            new_state is None
+            or old_state is None
+            or old_state.state == STATE_UNAVAILABLE
+            or old_state.state == new_state.state
+            or new_state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+            or old_state.attributes.get(ATTR_RESTORED)
+            or new_state.attributes.get(ATTR_RESTORED)
+            or new_state.attributes.get(ATTR_EVENT_TYPE) != trigger_type
+        ):
             return
-        if new_state.attributes.get(ATTR_EVENT_TYPE) != trigger_type:
+        fired_at = dt_util.parse_datetime(new_state.state)
+        previous = dt_util.parse_datetime(old_state.state)
+        if fired_at is None or (previous is not None and fired_at <= previous):
             return
         hass.async_run_hass_job(
             job,
@@ -212,6 +236,8 @@ async def _attach_event_trigger(
                     CONF_ENTITY_ID: entity_id,
                     CONF_TYPE: trigger_type,
                     "event_type": trigger_type,
+                    "from_state": old_state,
+                    "to_state": new_state,
                     "description": f"Sharesight event '{trigger_type}'",
                 }
             },
@@ -238,8 +264,7 @@ async def _attach_numeric_trigger(
             translation_key="device_not_portfolio",
             translation_placeholders={"device_id": str(device_id)},
         )
-    target_uid = _numeric_target_unique_id(portfolio_id, trigger_type)
-    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, target_uid)
+    entity_id = _numeric_target(hass, device_id, portfolio_id, trigger_type)
     if entity_id is None:
         raise InvalidDeviceAutomationConfig(
             f"No target sensor for Sharesight trigger '{trigger_type}'",

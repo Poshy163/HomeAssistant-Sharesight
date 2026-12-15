@@ -735,12 +735,9 @@ def test_a_cooldown_short_circuits_the_next_poll() -> None:
 def test_a_revoked_grant_asks_for_reauthentication_immediately() -> None:
     # It subclasses aiohttp.ClientResponseError, which is precisely why a
     # generic "except ClientError" used to swallow it and retry forever.
+    from homeassistant.exceptions import OAuth2TokenRequestReauthError
     from multidict import CIMultiDict, CIMultiDictProxy
     from yarl import URL
-
-    from custom_components.sharesight.coordinator import (
-        OAuth2TokenRequestReauthError,
-    )
 
     if not issubclass(OAuth2TokenRequestReauthError, aiohttp.ClientResponseError):
         pytest.skip("This Home Assistant version predates dedicated OAuth exceptions")
@@ -813,6 +810,50 @@ def test_cash_transactions_are_fetched_per_account() -> None:
     run(coordinator._async_setup())
     data = poll(coordinator)
     assert len(data["cash_account_transactions"]["cash_account_transactions"]) == 4
+
+
+def test_cash_membership_and_per_account_expiry_are_authoritative() -> None:
+    coordinator = build()
+    run(coordinator._async_setup())
+    initial = poll(coordinator)["cash_account_transactions"]
+    assert initial["has_cash_accounts"]
+    assert initial["cash_account_transactions"][0]["currency_code"] == "AUD"
+    account_id = int(F.CASH_ACCOUNTS_V2[0]["id"])
+    rows, _ = coordinator._cash_transactions_by_account[account_id]
+    coordinator._cash_transactions_by_account[account_id] = (rows, float("-inf"))
+    coordinator._note_cash_tx_failure(account_id)
+    partial = {"cash_accounts_v2": {"cash_accounts": F.CASH_ACCOUNTS_V2}}
+    run(coordinator._fetch_cash_transactions(partial, "token"))
+    coordinator._replay_missing(partial)
+    assert "cash_account_transactions" not in partial
+
+    no_accounts = {"cash_accounts_v2": {"cash_accounts": []}}
+    run(coordinator._fetch_cash_transactions(no_accounts, "token"))
+    assert no_accounts["cash_account_transactions"] == {
+        "cash_account_transactions": [],
+        "has_cash_accounts": False,
+    }
+    assert not coordinator._cash_transactions_by_account
+
+
+def test_only_the_rejected_oauth_token_is_invalidated_during_lockout() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    coordinator = build()
+    token = {"access_token": "new", "refresh_token": "refresh", "expires_at": 300}
+    coordinator.entry.data = {"token": token}
+    update = Mock()
+    coordinator.hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=update))
+    error = SharesightApiError(status=401, reason="Token incorrect, expired or locked out")
+    coordinator._note_api_error(error, "old")
+    update.assert_not_called()
+    coordinator._note_api_error(error, "new")
+    update.assert_called_once_with(coordinator.entry, data={"token": {**token, "expires_at": 0}})
+    assert coordinator.lockout_seconds_remaining > 0
+    before = coordinator.oauth_session.calls
+    assert "error" in run(coordinator._one_shot(Endpoint("v3", "portfolios")))
+    assert coordinator.oauth_session.calls == before
 
 
 def test_cash_transactions_wait_for_a_complete_per_account_snapshot() -> None:
@@ -1144,6 +1185,67 @@ def test_one_shot_calls_return_an_error_block_rather_than_raising() -> None:
     result = run(coordinator.async_get_sharechecker(123))
     assert "error" in result
     assert result["status"] == 403
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_custom_group_id_reaches_both_performance_versions(fallback) -> None:
+    coordinator = build()
+
+    def response(version, path, params):
+        if fallback and version == "v3":
+            raise _api_error(406, "Version not supported")
+        report = {"grouping": params["grouping"], "custom_group_id": params["custom_group_id"]}
+        return {"report": report} if version == "v3" else report
+
+    coordinator.sharesight._respond = response
+    result = run(
+        coordinator.async_generate_performance_report(
+            "2026-08-01", "2026-08-31", grouping="custom_group", custom_group_id=123
+        )
+    )
+    assert result == {"grouping": "custom_group", "custom_group_id": 123}
+    params = {
+        "start_date": "2026-08-01",
+        "end_date": "2026-08-31",
+        "grouping": "custom_group",
+        "custom_group_id": 123,
+    }
+    expected = [("v3", f"portfolios/{PID}/performance", params)]
+    if fallback:
+        expected.append(("v2", f"portfolios/{PID}/performance.json", params))
+    assert coordinator.sharesight.requests == expected
+
+
+@pytest.mark.parametrize("cached_fallback", [False, True])
+@pytest.mark.parametrize("version_refused", [False, True])
+def test_currency_grouping_never_uses_unsupported_v2_fallback(
+    cached_fallback, version_refused
+) -> None:
+    coordinator = build(
+        failures={"performance": _api_error(406, "Version not supported")}
+        if version_refused
+        else {}
+    )
+    if cached_fallback:
+        endpoint = Endpoint("v3", f"portfolios/{PID}/performance", fallback_version="v2")
+        coordinator._fallback_routes.add(coordinator._fallback_route_key(endpoint))
+    result = run(
+        coordinator.async_generate_performance_report(
+            "2026-08-01", "2026-08-31", grouping="currency"
+        )
+    )
+    assert coordinator.sharesight.requests == [
+        (
+            "v3",
+            f"portfolios/{PID}/performance",
+            {"start_date": "2026-08-01", "end_date": "2026-08-31", "grouping": "currency"},
+        )
+    ]
+    if version_refused:
+        assert result["status"] == 406
+        assert "Version not supported" in result["error"]
+    else:
+        assert "error" not in result
 
 
 def test_official_costs_prefer_the_single_public_call() -> None:

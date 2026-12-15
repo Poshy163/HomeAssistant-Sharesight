@@ -13,6 +13,7 @@ The end-to-end setup path is covered separately in ``tests/ha/``.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import UTC, date, datetime, timedelta
 from typing import ClassVar
 
@@ -47,6 +48,7 @@ class _Options(dict):
 class _Entry:
     def __init__(self, options: dict | None = None) -> None:
         self.options = _Options(options or {})
+        self.data = {}
         self.entry_id = "test-entry"
 
 
@@ -86,7 +88,8 @@ def make_coordinator(
     coordinator._seen_upcoming_ids = set()
     coordinator._seen_cash_tx_ids = set()
     coordinator._activity_sources_seeded = set()
-    coordinator._seen_holding_symbols = set()
+    coordinator._previous_holdings = {}
+    coordinator._pending_holding_events = {"holding_opened": deque(), "holding_closed": deque()}
     coordinator._holdings_snapshot_seeded = False
     coordinator._seen_daily_close_date = None
     coordinator.current_date = TODAY
@@ -186,14 +189,14 @@ def test_slow_tier_has_an_all_time_window_on_the_public_api() -> None:
     assert all_time.params["include_sales"] == "true"
 
 
-def test_extended_windows_are_enabled_by_default() -> None:
+def test_extended_windows_are_opt_in() -> None:
     coordinator = make_coordinator()
     keys = {e.key for e in coordinator._slow_endpoints(TODAY)}
-    assert {"three-month", "six-month", "one-year", "three-year"} <= keys
+    assert keys.isdisjoint({"three-month", "six-month", "one-year", "three-year", "five-year"})
 
-    opted_out = make_coordinator(options={"enable_extended_performance": False})
-    keys = {e.key for e in opted_out._slow_endpoints(TODAY)}
-    assert "one-year" not in keys
+    opted_in = make_coordinator(options={"enable_extended_performance": True})
+    keys = {e.key for e in opted_in._slow_endpoints(TODAY)}
+    assert {"three-month", "six-month", "one-year", "three-year"} <= keys
 
 
 def test_extended_windows_clamped_to_inception_reuse_the_all_time_report() -> None:
@@ -280,8 +283,7 @@ def test_endpoint_cooldown_key_separates_windows_of_one_path() -> None:
     coordinator = make_coordinator()
     optional = coordinator._optional_endpoints(TODAY)
     payouts = [e for e in optional if e.path.removesuffix(".json").endswith("/payouts")]
-    assert len(payouts) == 2
-    assert payouts[0].cooldown_key != payouts[1].cooldown_key
+    assert len(payouts) == len({endpoint.cooldown_key for endpoint in payouts}) == 3
 
 
 def test_endpoint_str_is_loggable() -> None:
@@ -578,6 +580,7 @@ def test_announced_dividend_event_carries_a_real_ex_date() -> None:
     coordinator = make_coordinator()
     first = F.coordinator_data()
     first["upcoming_payouts"] = {"payouts": []}
+    first["upcoming_payments"] = {"payouts": []}
     coordinator._post_process(first, TODAY)
     coordinator.data = first
 
@@ -607,6 +610,7 @@ def test_activity_money_fields_are_explicit_in_mixed_currency_portfolio() -> Non
     first = F.coordinator_data()
     first["payouts"] = {"payouts": []}
     first["upcoming_payouts"] = {"payouts": []}
+    first["upcoming_payments"] = {"payouts": []}
     first["trades"] = {"trades": []}
     first["cash_account_transactions"] = {"cash_account_transactions": []}
     coordinator._post_process(first, TODAY)
@@ -619,6 +623,7 @@ def test_activity_money_fields_are_explicit_in_mixed_currency_portfolio() -> Non
     second = F.coordinator_data()
     second["payouts"] = {"payouts": [foreign_payout]}
     second["upcoming_payouts"] = {"payouts": []}
+    second["upcoming_payments"] = {"payouts": []}
     second["trades"] = {"trades": [foreign_trade]}
     second["cash_accounts_v2"] = {"cash_accounts": [foreign_account]}
     second["cash_account_transactions"] = {"cash_account_transactions": [foreign_cash]}
@@ -651,10 +656,11 @@ def test_holding_closed_fires_for_an_authoritative_empty_snapshot() -> None:
     second["report"] = dict(F.performance_report(), holdings=[])
     second["holdings"] = {"holdings": [], "value": 0}
     coordinator._post_process(second, TODAY)
-    assert second["activity_events"]["holding_closed"] == [
-        {"symbol": symbol}
-        for symbol in sorted(analytics.holding_symbol(holding) for holding in F.OPEN_HOLDINGS)
-    ]
+    closed = second["activity_events"]["holding_closed"]
+    assert {row["holding_id"] for row in closed} == {h["id"] for h in F.OPEN_HOLDINGS}
+    assert {row["symbol"] for row in closed} == {
+        analytics.holding_symbol(h) for h in F.OPEN_HOLDINGS
+    }
 
 
 def test_holding_closed_does_not_fire_for_a_missing_snapshot() -> None:

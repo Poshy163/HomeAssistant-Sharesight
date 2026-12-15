@@ -5,19 +5,18 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 from homeassistant import config_entries
 from homeassistant.components.application_credentials import (
     ClientCredential,
     async_import_client_credential,
 )
+from homeassistant.core import DOMAIN as HOMEASSISTANT_DOMAIN
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.setup import async_setup_component
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
-from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 from SharesightAPI import SharesightResponse
 import voluptuous as vol
 
@@ -33,6 +32,7 @@ from custom_components.sharesight.const import (
 )
 
 from .conftest import CLIENT_ID, CLIENT_SECRET, PORTFOLIO_ID
+from .plugin import AiohttpClientMocker, ClientSessionGenerator, MockConfigEntry
 
 REDIRECT_URI = "https://example.com/auth/external/callback"
 
@@ -45,6 +45,8 @@ async def _complete_oauth(
     aioclient_mock: AiohttpClientMocker,
     result: dict[str, Any],
     account_type: str = ACCOUNT_STANDARD,
+    *,
+    token_status: int = 200,
 ) -> dict[str, Any]:
     """Drive Home Assistant's external OAuth step to completion."""
     state = config_entry_oauth2_flow._encode_jwt(
@@ -61,12 +63,17 @@ async def _complete_oauth(
     aioclient_mock.clear_requests()
     aioclient_mock.post(
         TOKEN_URL[account_type],
-        json={
-            "refresh_token": "mock-refresh-token",
-            "access_token": "mock-access-token",
-            "type": "Bearer",
-            "expires_in": 1800,
-        },
+        status=token_status,
+        json=(
+            {
+                "refresh_token": "mock-refresh-token",
+                "access_token": "mock-access-token",
+                "type": "Bearer",
+                "expires_in": 1800,
+            }
+            if token_status == 200
+            else {"error": "invalid_client" if token_status < 500 else "server_error"}
+        ),
     )
     return await hass.config_entries.flow.async_configure(result["flow_id"])
 
@@ -219,6 +226,76 @@ async def test_developer_account_uses_the_sandbox_endpoints(
 
 
 @pytest.mark.usefixtures("current_request_with_host", "setup_credentials")
+@pytest.mark.parametrize(
+    ("error", "reason", "translation_domain"),
+    [
+        (aiohttp.ClientError("connection failed"), "oauth_failed", HOMEASSISTANT_DOMAIN),
+        (TimeoutError("token timeout"), "oauth_timeout", HOMEASSISTANT_DOMAIN),
+    ],
+    ids=["central-client-error", "central-oauth-timeout"],
+)
+async def test_oauth_abort_uses_the_domain_owning_its_translation(
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+    error: Exception,
+    reason: str,
+    translation_domain: str,
+) -> None:
+    """Core owns shared errors while Sharesight keeps its deployment guidance."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_ACCOUNT_TYPE: ACCOUNT_STANDARD}
+    )
+    with patch.object(
+        config_entry_oauth2_flow.LocalOAuth2Implementation,
+        "async_resolve_external_data",
+        side_effect=error,
+    ):
+        result = await _complete_oauth(hass, hass_client_no_auth, aioclient_mock, result)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == reason
+    assert result["translation_domain"] == translation_domain
+
+
+@pytest.mark.usefixtures("current_request_with_host", "setup_credentials")
+@pytest.mark.parametrize(
+    ("token_status", "reason", "translation_domain"),
+    [
+        (401, "oauth_unauthorized", DOMAIN),
+        (503, "oauth_failed", HOMEASSISTANT_DOMAIN),
+    ],
+    ids=["local-credential-rejection", "central-transient-http-failure"],
+)
+async def test_token_http_failure_uses_the_matching_guidance(
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+    token_status: int,
+    reason: str,
+    translation_domain: str,
+) -> None:
+    """Real helper exception mapping must keep account mismatch advice on 401."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_ACCOUNT_TYPE: ACCOUNT_STANDARD}
+    )
+
+    result = await _complete_oauth(
+        hass, hass_client_no_auth, aioclient_mock, result, token_status=token_status
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == reason
+    assert result["translation_domain"] == translation_domain
+
+
+@pytest.mark.usefixtures("current_request_with_host", "setup_credentials")
 async def test_duplicate_portfolio_is_rejected(
     hass: HomeAssistant,
     hass_client_no_auth: ClientSessionGenerator,
@@ -257,6 +334,7 @@ async def test_reauth_updates_the_existing_entry(
     result = await _complete_oauth(hass, hass_client_no_auth, aioclient_mock, result)
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
+    assert result["translation_domain"] == HOMEASSISTANT_DOMAIN
     assert mock_config_entry.data["token"]["access_token"] == "mock-access-token"
     # The portfolio selection survives reauthentication.
     assert mock_config_entry.data[CONF_PORTFOLIO_ID] == PORTFOLIO_ID
@@ -330,17 +408,12 @@ async def test_reauth_with_the_wrong_account_is_refused(
     assert result["reason"] == "wrong_account"
 
 
-@pytest.mark.usefixtures("setup_credentials")
-async def test_reconfigure_protects_the_portfolio_identity(
+async def test_immutable_portfolio_does_not_offer_reconfiguration(
     hass: HomeAssistant, mock_config_entry: MockConfigEntry
 ) -> None:
-    """Switching portfolio IDs would duplicate every registry identity."""
     mock_config_entry.add_to_hass(hass)
-
-    result = await mock_config_entry.start_reconfigure_flow(hass)
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "portfolio_identity_immutable"
-    assert mock_config_entry.data[CONF_PORTFOLIO_ID] == PORTFOLIO_ID
+    await async_setup_component(hass, DOMAIN, {})
+    assert not mock_config_entry.supports_reconfigure
 
 
 @pytest.mark.usefixtures("setup_credentials")
@@ -350,8 +423,9 @@ async def test_options_flow(hass: HomeAssistant, mock_config_entry: MockConfigEn
     result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "init"
-    assert result["data_schema"]({})["enable_holding_entities"] is True
-    assert result["data_schema"]({})["enable_extended_performance"] is True
+    assert result["data_schema"]({})["enable_holding_entities"] is False
+    assert result["data_schema"]({})["enable_extended_performance"] is False
+    assert result["data_schema"]({})["enable_custom_investment_maturity"] is False
 
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],

@@ -284,13 +284,13 @@ def test_currency_allocation(holdings) -> None:
 
 
 def test_label_allocation_counts_a_holding_once_per_label(holdings) -> None:
-    result = analytics.build_label_allocation(holdings)
+    result = analytics.build_label_allocation(holdings, portfolio_value=25000.0)
     by_label = {entry["label"]: entry for entry in result}
     assert by_label["Core"]["value"] == 14000.0
     assert by_label["Core"]["holding_count"] == 2
     assert by_label["Growth"]["value"] == 4000.0
     # Labels are non-exclusive, so the percentages need not sum to 100.
-    assert by_label["Core"]["percentage"] == pytest.approx(63.64, abs=0.01)
+    assert by_label["Core"]["percentage"] == 56.0
 
 
 # --------------------------------------------------------------------------
@@ -450,7 +450,7 @@ def test_forecast_next_dividend_uses_the_ex_date_fallback() -> None:
 
 
 def test_forecast_handles_empty_inputs() -> None:
-    result = analytics.build_income_forecast(None, None, None, TODAY)
+    result = analytics.build_income_forecast([], {}, None, TODAY)
     assert result["forward_annual_income"] == 0.0
     assert result["forward_yield_percent"] is None
     assert result["days_to_next"] is None

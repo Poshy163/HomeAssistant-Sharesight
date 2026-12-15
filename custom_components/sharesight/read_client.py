@@ -25,8 +25,19 @@ class ReadRoute:
 
 
 _DATES = frozenset({"start_date", "end_date"})
-_BOOLS = frozenset({"consolidated", "average_purchase_price", "cost_base"})
+_BOOLS = frozenset({"consolidated", "include_sales", "average_purchase_price", "cost_base"})
+_GROUPING = frozenset({"grouping", "custom_group_id", "consolidated"})
 _ROUTES = (
+    ReadRoute(r"v2/groups.json", "list_groups"),
+    ReadRoute(r"v3/custom_investments", "list_custom_investments", frozenset({"portfolio_id"})),
+    ReadRoute(
+        r"v2/portfolios/([^/]+)/valuation.json",
+        "get_portfolio_valuation",
+        _GROUPING | {"balance_date", "include_sales"},
+    ),
+    ReadRoute(
+        r"v2/portfolios/([^/]+)/diversity.json", "get_portfolio_diversity", _GROUPING | {"date"}
+    ),
     ReadRoute(r"v3/watchlist.json", "get_watchlist", frozenset({"start_date"})),
     ReadRoute(r"v3/instruments/([^/]+)/sharechecker", "get_sharechecker"),
     ReadRoute(
@@ -39,7 +50,9 @@ _ROUTES = (
         frozenset({"start_date"}),
     ),
     ReadRoute(
-        r"v3/holdings/([^/]+)", "get_holding", _BOOLS - {"consolidated"} | {"values_over_time"}
+        r"v3/holdings/([^/]+)",
+        "get_holding",
+        frozenset({"average_purchase_price", "cost_base", "values_over_time"}),
     ),
     ReadRoute(r"v3/portfolios/([^/]+)/value", "get_portfolio_value", frozenset({"consolidated"})),
     ReadRoute(

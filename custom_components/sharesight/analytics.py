@@ -133,6 +133,14 @@ def monetary_amount_details(
     }
 
 
+def trade_brokerage(trade: Trade) -> Any:
+    """Preserve zero and distinguish it from a fee the API omitted."""
+    for key in ("brokerage", "fee", "commission", "fees"):
+        if trade.get(key) is not None:
+            return trade[key]
+    return None
+
+
 def brokerage_to_portfolio_currency(
     trade: Trade,
     amount: Any,
@@ -160,13 +168,174 @@ def brokerage_to_portfolio_currency(
     )
     instrument_code = str(embedded_instrument_code or "").upper()
 
-    if brokerage_code and portfolio_code and brokerage_code == portfolio_code:
+    if raw == 0 or (brokerage_code and portfolio_code and brokerage_code == portfolio_code):
         return raw
     if brokerage_code and instrument_code and brokerage_code == instrument_code:
-        return to_portfolio_currency(trade, raw)
+        rate = _fx_rate(trade)
+        if rate is None and portfolio_code:
+            return None
+        return raw / rate if rate is not None else raw
     if brokerage_code and portfolio_code:
         return None
     return to_portfolio_currency(trade, raw)
+
+
+def cash_identity(row: Any) -> str | None:
+    """Prefer a stable cash-account ID. Support older, name-only payloads."""
+    if not isinstance(row, dict):
+        return None
+    account_id = row.get("id")
+    if isinstance(account_id, int | str) and not isinstance(account_id, bool):
+        if token := str(account_id).strip():
+            return f"id:{token}"
+    name = row.get("name")
+    return name if isinstance(name, str) and name.strip() else None
+
+
+def deduplicate_cash_accounts(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove repeated accounts without merging different IDs with the same name."""
+    seen: set[str] = set()
+    unique = []
+    for row in rows:
+        key = cash_identity(row)
+        if key is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        unique.append(row)
+    return unique
+
+
+def cash_summary(report: Any) -> dict[str, float | int | None]:
+    """Distinguish an authoritative empty cash list from an incomplete balance."""
+    rows = report.get("cash_accounts") if isinstance(report, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return {"cash_accounts_count": None, "total_cash_value": None}
+    accounts = deduplicate_cash_accounts(rows)
+    amounts = [_f(account.get("value")) for account in accounts]
+    return {
+        "cash_accounts_count": len(accounts),
+        "total_cash_value": None if None in amounts else round(sum(amounts), 2),
+    }
+
+
+def filtered_trades(source: Any) -> Any:
+    """Keep the original envelope intact for diagnostics and exclude rejected trades."""
+    rows = source.get("trades") if isinstance(source, dict) else None
+    if not isinstance(rows, list):
+        return source
+    return {
+        **source,
+        "trades": [
+            row
+            for row in rows
+            if isinstance(row, dict)
+            and str(row.get("state") or row.get("status") or "").strip().lower() != "rejected"
+        ],
+    }
+
+
+def executed_trades(rows: list[Trade]) -> list[Trade]:
+    """Restrict financial metrics to booked trades, allowing legacy unmarked rows."""
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        state = row.get("state") or row.get("status")
+        if state:
+            if str(state).strip().lower() != "confirmed":
+                continue
+        elif "confirmed" in row and row["confirmed"] is not True:
+            continue
+        result.append(row)
+    return result
+
+
+def build_contributions_summary(
+    cash_transactions_data: dict | None, currency: str
+) -> dict[str, Any]:
+    """Compute contribution summary from cash account transactions."""
+    if not isinstance(cash_transactions_data, dict):
+        return {}
+    transactions = cash_transactions_data.get("cash_account_transactions")
+    if not isinstance(transactions, list):
+        return {}
+
+    total_contributions = 0.0
+    total_withdrawals = 0.0
+    contribution_count = 0
+    withdrawal_count = 0
+    deposits_complete = True
+    withdrawals_complete = True
+    latest = None
+
+    for tx in transactions:
+        if not isinstance(tx, dict):
+            continue
+
+        tx_type = tx.get("type_name")
+        if not tx_type:
+            tx_type_obj = tx.get("cash_account_transaction_type")
+            if isinstance(tx_type_obj, dict):
+                tx_type = tx_type_obj.get("name")
+        tx_type = str(tx_type or "").upper()
+
+        # A settled trade or a dividend credit is not an external
+        # contribution, so anything tied to one is excluded outright.
+        if any(tx.get(field) is not None for field in ("trade_id", "payout_id")):
+            continue
+        if tx_type:
+            if tx_type not in {"DEPOSIT", "WITHDRAWAL", "OPENING BALANCE"}:
+                continue
+        # Sharesight leaves the type null on some broker-synced rows.
+        # Skipping those silently dropped real deposits - one live
+        # portfolio was understating its contributions ten-fold - so an
+        # untyped row is classified by the sign of its amount instead.
+
+        native_amount = _f(tx.get("amount"))
+        if native_amount is None:
+            deposits_complete = withdrawals_complete = False
+            continue
+        amount = monetary_amount_details(tx, native_amount, currency)["amount"]
+        if native_amount > 0:
+            if amount is None:
+                deposits_complete = False
+            else:
+                total_contributions += amount
+            contribution_count += 1
+        elif native_amount < 0:
+            if amount is None:
+                withdrawals_complete = False
+            else:
+                total_withdrawals += abs(amount)
+            withdrawal_count += 1
+
+        dt = tx.get("date_time") or tx.get("date")
+        if dt:
+            dt_value = str(dt)
+            if latest is None or dt_value > latest.get("date_time", ""):
+                latest = {"date_time": dt_value, "amount": amount}
+
+    avg_contribution = (
+        round(total_contributions / contribution_count, 2)
+        if contribution_count and deposits_complete
+        else None
+    )
+
+    return {
+        "total_contributions": round(total_contributions, 2) if deposits_complete else None,
+        "total_withdrawals": round(total_withdrawals, 2) if withdrawals_complete else None,
+        "net_contributions": round(total_contributions - total_withdrawals, 2)
+        if deposits_complete and withdrawals_complete
+        else None,
+        "last_contribution_date": latest.get("date_time", "")[:10] if latest else None,
+        "last_contribution_amount": round(latest["amount"], 2)
+        if latest and latest["amount"] is not None
+        else None,
+        "contribution_count": contribution_count,
+        "withdrawal_count": withdrawal_count,
+        "average_contribution_amount": avg_contribution,
+    }
 
 
 def holding_currency(holding: Holding) -> str | None:
@@ -179,14 +348,56 @@ def holding_currency(holding: Holding) -> str | None:
     """
     if not isinstance(holding, dict):
         return None
+    currency = holding.get("instrument_currency")
+    instrument = holding.get("instrument")
     for candidate in (
-        (holding.get("instrument_currency") or {}).get("code"),
+        currency.get("code") if isinstance(currency, dict) else currency,
         holding.get("currency_code"),
-        (holding.get("instrument") or {}).get("currency_code"),
+        instrument.get("currency_code") if isinstance(instrument, dict) else None,
     ):
-        if candidate:
-            return str(candidate).upper()
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip().upper()
     return None
+
+
+def historical_holding_currencies(report: Any, portfolio_id: str | int) -> dict[str, str | None]:
+    """Index sold positions by holding ID, never by a potentially reused symbol."""
+    if not isinstance(report, dict) or "error" in report or report.get("consolidated") is True:
+        return {}
+    if report.get("portfolio_id") is not None and str(report["portfolio_id"]) != str(portfolio_id):
+        return {}
+    rows = report.get("holdings")
+    if not isinstance(rows, list) or report.get("include_sales") in (False, "false"):
+        return {}
+    currencies: dict[str, str | None] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        holding_id = row.get("id")
+        if not isinstance(holding_id, int | str) or isinstance(holding_id, bool):
+            continue
+        key = str(holding_id).strip()
+        if not key:
+            continue
+        currency = row.get("instrument_currency")
+        code = currency.get("code") if isinstance(currency, dict) else None
+        code = code.strip().upper() if isinstance(code, str) else ""
+        if (
+            len(code) != 3
+            or not code.isascii()
+            or not code.isalpha()
+            or (row.get("holding_id") is not None and str(row["holding_id"]) != key)
+            or (
+                row.get("portfolio_id") is not None
+                and str(row["portfolio_id"]) != str(portfolio_id)
+            )
+            or (key in currencies and currencies[key] != code)
+        ):
+            # The same ID must have one unambiguous instrument currency.
+            currencies[key] = None
+        else:
+            currencies[key] = code
+    return currencies
 
 
 def holding_symbol(holding: Holding) -> str | None:
@@ -199,6 +410,7 @@ def holding_symbol(holding: Holding) -> str | None:
         or instrument.get("code")
         or holding.get("code")
         or holding.get("symbol")
+        or instrument.get("symbol")
     )
 
 
@@ -208,6 +420,25 @@ def holding_market(holding: Holding) -> str | None:
         return None
     instrument = holding.get("instrument") or {}
     return holding.get("market") or instrument.get("market_code") or holding.get("market_code")
+
+
+def market_qualified_symbol(row: Holding) -> str | None:
+    """Return Sharesight's market and instrument code, where both are known."""
+    symbol = holding_symbol(row)
+    market = holding_market(row)
+    return f"{market}:{symbol}" if isinstance(market, str) and symbol else None
+
+
+def holding_identity(holding: Holding) -> str | None:
+    """Identify a holding independently of its ticker or location in the report."""
+    if not isinstance(holding, dict):
+        return None
+    holding_id = holding.get("holding_id")
+    if holding_id is None:
+        holding_id = holding.get("id")
+    if holding_id is not None:
+        return f"holding:{holding_id}"
+    return market_qualified_symbol(holding) or holding_symbol(holding)
 
 
 # Field-name fallbacks for the two numbers that decide whether a holding row
@@ -286,10 +517,12 @@ def build_instrument_lookup(
     lookup: dict[str, dict[str, Any]] = {}
     if not isinstance(user_instruments_data, dict):
         return lookup
+    used_codes: set[str] = set()
     for inst in user_instruments_data.get("instruments", []) or []:
         if not isinstance(inst, dict):
             continue
         subset = {
+            "market_code": inst.get("market_code"),
             "pe_ratio": inst.get("pe_ratio"),
             "eps": inst.get("eps"),
             "nta": inst.get("nta"),
@@ -307,8 +540,12 @@ def build_instrument_lookup(
         market = inst.get("market_code")
         if code and market:
             lookup[f"{code}.{market}"] = subset
-        if code and code not in lookup:
-            lookup[code] = subset
+        if code:
+            if code in used_codes:
+                lookup.pop(code, None)
+            else:
+                lookup[code] = subset
+                used_codes.add(code)
         inst_id = inst.get("id")
         if inst_id is not None:
             lookup.setdefault(f"id:{inst_id}", subset)
@@ -321,14 +558,15 @@ def lookup_instrument(lookup: dict[str, dict[str, Any]], holding: Holding) -> di
         return None
     symbol = holding_symbol(holding)
     market = holding_market(holding)
-    if symbol and market and f"{symbol}.{market}" in lookup:
-        return lookup[f"{symbol}.{market}"]
-    if symbol and symbol in lookup:
-        return lookup[symbol]
     instrument = holding.get("instrument") or {}
     inst_id = instrument.get("id") or holding.get("instrument_id")
-    if inst_id is not None:
-        return lookup.get(f"id:{inst_id}")
+    if inst_id is not None and f"id:{inst_id}" in lookup:
+        return lookup[f"id:{inst_id}"]
+    if symbol and market and f"{symbol}.{market}" in lookup:
+        return lookup[f"{symbol}.{market}"]
+    if symbol and (candidate := lookup.get(symbol)):
+        if not market or not candidate.get("market_code") or candidate["market_code"] == market:
+            return candidate
     return None
 
 
@@ -390,34 +628,43 @@ def holding_symbol_aliases(holding: Holding) -> set[str]:
     return {str(value) for value in candidates if value}
 
 
-def _alias_entries(result: dict[str, dict[str, Any]], holdings: list[Holding]) -> None:
-    """Point every alias of a held symbol at the same entry object."""
+def holding_aliases(holdings: list[Holding]) -> dict[str, str | None]:
+    """Map each symbol and qualified code to a holding, marking ambiguous aliases."""
+    aliases: dict[str, str | None] = {}
     for holding in holdings or []:
-        primary = holding_symbol(holding)
-        if not primary or primary not in result:
-            continue
-        entry = result[primary]
-        for alias in holding_symbol_aliases(holding):
-            result.setdefault(alias, entry)
+        if key := holding_identity(holding):
+            names = holding_symbol_aliases(holding)
+            if qualified := market_qualified_symbol(holding):
+                names.add(qualified)
+            for name in names:
+                if aliases.setdefault(name, key) != key:
+                    aliases[name] = None
+    return aliases
 
 
-def _holding_id_to_symbol(holdings: list[Holding]) -> dict[str, str]:
-    """Map str(holding_id) -> symbol for joining payouts/trades to holdings."""
-    mapping: dict[str, str] = {}
-    for holding in holdings or []:
-        if not isinstance(holding, dict):
-            continue
-        symbol = holding_symbol(holding)
-        holding_id = holding.get("id")
-        if holding_id is not None and symbol:
-            mapping[str(holding_id)] = symbol
-    return mapping
+def _transaction_holding_key(row: dict[str, Any], aliases: dict[str, str | None]) -> str | None:
+    """Join a payout/trade without confusing its transaction ID with a holding ID."""
+    if (holding_id := row.get("holding_id")) is not None:
+        return f"holding:{holding_id}"
+    qualified = market_qualified_symbol(row)
+    if qualified:
+        return aliases.get(qualified, qualified)
+    symbol = holding_symbol(row)
+    return aliases.get(symbol, symbol) if symbol else None
+
+
+def _alias_entries(result: dict[str, dict[str, Any]], aliases: dict[str, str | None]) -> None:
+    """Keep historical symbol lookups only where they identify exactly one holding."""
+    for alias, key in aliases.items():
+        if key is not None and key in result:
+            result.setdefault(alias, result[key])
 
 
 def build_holding_income(
     payouts: list[Payout],
     holdings: list[Holding],
     today: date,
+    portfolio_currency: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Per-holding dividend income keyed by symbol.
 
@@ -431,10 +678,10 @@ def build_holding_income(
     credits and withholding tax are left alone: Sharesight documents those as
     already being in the portfolio currency.
     """
-    id_to_symbol = _holding_id_to_symbol(holdings)
+    aliases = holding_aliases(holdings)
     cost_by_symbol: dict[str, float | None] = {}
     for holding in holdings or []:
-        symbol = holding_symbol(holding)
+        symbol = holding_identity(holding)
         if symbol:
             cost_by_symbol[symbol] = _holding_cost_base(holding)
 
@@ -443,10 +690,7 @@ def build_holding_income(
     for payout in payouts or []:
         if not isinstance(payout, dict):
             continue
-        holding_id = payout.get("holding_id")
-        symbol = id_to_symbol.get(str(holding_id)) if holding_id is not None else None
-        if not symbol:
-            symbol = payout.get("symbol")
+        symbol = _transaction_holding_key(payout, aliases)
         if not symbol:
             continue
         entry = result.setdefault(
@@ -460,22 +704,27 @@ def build_holding_income(
             },
         )
         pay_date = payout_pay_date(payout)
-        amount = to_portfolio_currency(payout, payout.get("amount")) or 0.0
+        amount = monetary_amount_details(payout, payout.get("amount"), portfolio_currency)["amount"]
         entry["count"] += 1
         if pay_date and (
             entry["last_dividend_date"] is None or str(pay_date)[:10] > entry["last_dividend_date"]
         ):
             entry["last_dividend_date"] = str(pay_date)[:10]
-            entry["last_dividend_amount"] = round(amount, 2)
-        if pay_date and str(pay_date)[:10] >= cutoff:
-            entry["ttm_income"] += amount
+            entry["last_dividend_amount"] = round(amount, 2) if amount is not None else None
+        if pay_date and cutoff <= str(pay_date)[:10] <= today.isoformat():
+            if amount is None:
+                entry["ttm_income"] = None
+            elif entry["ttm_income"] is not None:
+                entry["ttm_income"] += amount
             franking = _f(payout.get("franking_credits"))
             if franking is not None:
                 entry["franking_ttm"] += franking
 
     for symbol, entry in result.items():
-        entry["ttm_income"] = round(entry["ttm_income"], 2)
+        if entry["ttm_income"] is not None:
+            entry["ttm_income"] = round(entry["ttm_income"], 2)
         entry["franking_ttm"] = round(entry["franking_ttm"], 2)
+        entry["holding_key"] = symbol
         entry["held"] = symbol in cost_by_symbol
         cost_base = cost_by_symbol.get(symbol)
         # A cost base has to be positive to divide by, and it has to be the
@@ -484,14 +733,14 @@ def build_holding_income(
         # the trailing income still reflects the old position, which produced
         # figures like 8579% on real data.  Above the ceiling the number is
         # not a yield, it is an artefact, so publish nothing.
-        if cost_base is not None and cost_base > 0:
+        if cost_base is not None and cost_base > 0 and entry["ttm_income"] is not None:
             candidate = round(entry["ttm_income"] / cost_base * 100, 2)
             entry["yield_on_cost"] = (
                 candidate if candidate <= _MAX_PLAUSIBLE_YIELD_PERCENT else None
             )
         else:
             entry["yield_on_cost"] = None
-    _alias_entries(result, holdings)
+    _alias_entries(result, aliases)
     return result
 
 
@@ -548,22 +797,19 @@ def build_holding_trades(
     instrument currency — it does not restate historic buys at the exchange
     rate Sharesight's official average purchase price uses.
     """
-    id_to_symbol = _holding_id_to_symbol(holdings)
+    aliases = holding_aliases(holdings)
     symbol_currencies = {
         str(symbol): holding_currency(holding)
         for holding in holdings or []
-        if isinstance(holding, dict) and (symbol := holding_symbol(holding)) is not None
+        if isinstance(holding, dict) and (symbol := holding_identity(holding)) is not None
     }
     result: dict[str, dict[str, Any]] = {}
     ordered_trades = sorted(
-        (trade for trade in trades or [] if isinstance(trade, dict)),
+        executed_trades(trades or []),
         key=_trade_order_key,
     )
     for trade in ordered_trades:
-        holding_id = trade.get("holding_id")
-        symbol = id_to_symbol.get(str(holding_id)) if holding_id is not None else None
-        if not symbol:
-            symbol = trade.get("symbol")
+        symbol = _transaction_holding_key(trade, aliases)
         if not symbol:
             continue
         entry = result.setdefault(
@@ -572,6 +818,7 @@ def build_holding_trades(
                 "count": 0,
                 "last_date": None,
                 "brokerage": 0.0,
+                "brokerage_complete": True,
                 "net_shares": 0.0,
                 "_buy_qty": 0.0,
                 "_buy_cost": 0.0,
@@ -584,14 +831,17 @@ def build_holding_trades(
         # Brokerage can be in the portfolio currency, instrument currency, or
         # an unrelated third currency. The trade exchange_rate only converts
         # the instrument currency, so never apply it blindly to all three.
+        fee = trade_brokerage(trade)
         brokerage = brokerage_to_portfolio_currency(
             trade,
-            trade.get("brokerage"),
+            fee,
             portfolio_currency,
             symbol_currencies.get(str(symbol)),
         )
         if brokerage is not None:
             entry["brokerage"] += brokerage
+        elif fee is not None:
+            entry["brokerage_complete"] = False
         qty = _f(trade.get("quantity")) or 0.0
         price = _f(trade.get("price")) or 0.0
         trade_type = str(trade.get("transaction_type") or "").upper()
@@ -620,7 +870,7 @@ def build_holding_trades(
         buy_qty = entry.pop("_buy_qty", 0.0)
         buy_cost = entry.pop("_buy_cost", 0.0)
         entry["vwap_buy_price"] = round(buy_cost / buy_qty, 4) if buy_qty > 0 else None
-    _alias_entries(result, holdings)
+    _alias_entries(result, aliases)
     return result
 
 
@@ -766,18 +1016,17 @@ def _trailing_yield(
     ``build_holding_income`` has already derived each holding's TTM income from
     the payouts feed, so divide that by the holding's current market value.
 
-    Approximate for foreign holdings — payout amounts are in the payout
-    currency while ``value`` is in portfolio currency — the same caveat
-    yield-on-cost already carries.
+    A complete payout feed with no record for this holding represents zero
+    income. A missing feed or a payout with an unknown conversion does not.
     """
     if not isinstance(holding_income, dict) or value <= 0:
         return None
     symbol = holding_symbol(holding)
     if not symbol:
         return None
-    entry = holding_income.get(str(symbol))
+    entry = holding_income.get(holding_identity(holding), holding_income.get(str(symbol)))
     if not isinstance(entry, dict):
-        return None
+        return 0.0
     ttm_income = _f(entry.get("ttm_income"))
     if ttm_income is None or ttm_income < 0:
         return None
@@ -903,8 +1152,6 @@ def build_portfolio_analytics(
                 holding_yield = _trailing_yield(holding, value, holding_income)
             # A holding with no payouts has a KNOWN yield of 0%, not an
             # unknown one, so it belongs in the denominator.
-            if holding_yield is None and isinstance(holding_income, dict):
-                holding_yield = 0.0
             if holding_yield is not None and holding_yield >= 0:
                 yield_weight += value
                 yield_weighted_sum += value * holding_yield
@@ -929,12 +1176,7 @@ def build_portfolio_analytics(
             result["effective_holdings"] = round(1.0 / hhi, 2)
         if currency_known_value > 0:
             base = (base_currency or "").upper()
-            if base and base in currency_buckets:
-                base_value = currency_buckets[base]
-            else:
-                # No declared base currency: the largest bucket is the best
-                # available guess, which is what this always did.
-                base_value = max(currency_buckets.values())
+            base_value = currency_buckets.get(base, 0.0) if base else max(currency_buckets.values())
             result["fx_exposure_percent"] = round(
                 (currency_known_value - base_value) / currency_known_value * 100, 2
             )
@@ -944,33 +1186,25 @@ def build_portfolio_analytics(
         result["pe_coverage_percent"] = coverage
         if coverage >= _MIN_PE_COVERAGE_PERCENT:
             result["weighted_pe"] = round(pe_weight / pe_earnings_weight, 2)
+    if equity_value > 0:
+        result["yield_coverage_percent"] = round(yield_weight / equity_value * 100, 2)
     if yield_weight > 0:
         result["weighted_yield"] = round(yield_weighted_sum / yield_weight, 2)
-        if equity_value > 0:
-            result["yield_coverage_percent"] = round(yield_weight / equity_value * 100, 2)
 
-    cash_value = 0.0
-    for account in report.get("cash_accounts", []) or []:
-        if not isinstance(account, dict):
-            continue
-        amount = _f(account.get("value"))
-        if amount is None:
-            amount = _f(account.get("balance"))
-        if amount is not None:
-            cash_value += amount
-    total_value = equity_value + cash_value
-    if total_value > 0:
+    cash_value = cash_summary(report)["total_cash_value"]
+    if cash_value is not None and (total_value := equity_value + cash_value) > 0:
         result["cash_drag_percent"] = round(cash_value / total_value * 100, 2)
 
     return result
 
 
 def build_income_forecast(
-    upcoming_payouts: list[Payout],
-    holding_income: dict[str, dict[str, Any]],
+    upcoming_payouts: list[Payout] | None,
+    holding_income: dict[str, dict[str, Any]] | None,
     portfolio_value: Any,
     today: date,
     held_symbols: set[str] | None = None,
+    portfolio_currency: str | None = None,
 ) -> dict[str, Any]:
     """Forward dividend-income projection.
 
@@ -999,65 +1233,78 @@ def build_income_forecast(
     Returns zero/None fields rather than raising when inputs are missing.
     """
     result: dict[str, Any] = {
-        "forward_annual_income": 0.0,
+        "forward_annual_income": None,
         "forward_yield_percent": None,
-        "income_30d": 0.0,
-        "income_90d": 0.0,
+        "income_30d": None,
+        "income_90d": None,
         "days_to_next": None,
-        "announced_income": 0.0,
+        "announced_income": None,
         "income_by_month": {},
     }
     if not isinstance(upcoming_payouts, list):
-        upcoming_payouts = []
-    if not isinstance(holding_income, dict):
-        holding_income = {}
+        return result
 
-    income_by_month: dict[str, float] = {}
-    announced_total = 0.0
-    announced_30d = 0.0
-    announced_90d = 0.0
-    announced_by_symbol: dict[str, float] = {}
+    income_by_month: dict[str, float | None] = {}
+    horizons = (30, 90, 365)
+    announced = dict.fromkeys(horizons, 0.0)
+    by_holding: dict[int, dict[str, float]] = {days: {} for days in horizons}
+    incomplete: set[int] = set()
     next_date: date | None = None
-    horizon_30 = today + timedelta(days=30)
-    horizon_90 = today + timedelta(days=90)
+    known_keys = (holding_income or {}).keys() | (held_symbols or set())
+    uses_holding_ids = any(key.startswith("holding:") for key in known_keys)
 
     for payout in upcoming_payouts:
         if not isinstance(payout, dict):
             continue
-        amount = to_portfolio_currency(payout, payout.get("amount"))
-        if amount is None:
-            amount = to_portfolio_currency(payout, payout.get("gross_amount"))
-        amount = amount or 0.0
-        announced_total += amount
-
-        symbol = payout.get("symbol")
-        if symbol:
-            announced_by_symbol[str(symbol)] = announced_by_symbol.get(str(symbol), 0.0) + amount
-
         pay_date = _parse_date(payout_pay_date(payout))
         upcoming_date = pay_date or _parse_date(payout_ex_date(payout))
+        if upcoming_date is None or upcoming_date < today:
+            continue
+        if next_date is None or upcoming_date < next_date:
+            next_date = upcoming_date
+
+        raw = payout.get("amount")
+        if raw is None:
+            raw = payout.get("gross_amount")
+        amount = monetary_amount_details(payout, raw, portfolio_currency)["amount"]
+        symbol = payout.get("symbol")
+        holding_id = payout.get("holding_id")
+        if holding_id is not None and uses_holding_ids:
+            # A pending dividend can belong to a previously sold position.
+            # Its ticker may now identify a different held investment.
+            symbol = f"holding:{holding_id}"
+        elif symbol and isinstance(holding_income, dict):
+            # Aliases can include an exchange-qualified ticker or a historical code.
+            qualified = market_qualified_symbol(payout)
+            match = holding_income.get(qualified) or holding_income.get(symbol)
+            if match:
+                symbol = match.get("holding_key", symbol)
 
         if pay_date is not None:
             month_key = pay_date.strftime("%Y-%m")
-            income_by_month[month_key] = round(income_by_month.get(month_key, 0.0) + amount, 2)
-            if today <= pay_date <= horizon_30:
-                announced_30d += amount
-            if today <= pay_date <= horizon_90:
-                announced_90d += amount
-
-        if (
-            upcoming_date is not None
-            and upcoming_date >= today
-            and (next_date is None or upcoming_date < next_date)
-        ):
-            next_date = upcoming_date
+            previous = income_by_month.get(month_key, 0.0)
+            income_by_month[month_key] = (
+                round(previous + amount, 2) if previous is not None and amount is not None else None
+            )
+        for days in horizons:
+            if (upcoming_date - today).days > days:
+                continue
+            if amount is None or (pay_date is None and days < 365):
+                incomplete.add(days)
+                continue
+            announced[days] += amount
+            if symbol:
+                buckets = by_holding[days]
+                buckets[symbol] = buckets.get(symbol, 0.0) + amount
 
     # Projected leg: the TTM run-rate of holdings still owned, net of whatever
-    # each has already announced.
-    projected_annual = 0.0
-    projected_30d = 0.0
-    projected_90d = 0.0
-    for symbol, entry in holding_income.items():
+    # each has already announced inside the same horizon.
+    result["announced_income"] = round(announced[365], 2) if 365 not in incomplete else None
+    projected = announced.copy()
+    counted: set[str] = set()
+    if holding_income is None:
+        incomplete.update(horizons)
+    for symbol, entry in (holding_income or {}).items():
         if not isinstance(entry, dict):
             continue
         if held_symbols is not None and symbol not in held_symbols:
@@ -1065,27 +1312,26 @@ def build_income_forecast(
         # build_holding_income marks entries it could match to a live holding.
         if held_symbols is None and entry.get("held") is False:
             continue
-        ttm = _f(entry.get("ttm_income"))
-        if not ttm or ttm <= 0:
+        key = entry.get("holding_key", symbol)
+        if key in counted:
             continue
-        announced = announced_by_symbol.get(symbol, 0.0)
-        projected_annual += max(0.0, ttm - announced)
-        daily = ttm / 365.0
-        projected_30d += max(0.0, daily * 30 - announced)
-        projected_90d += max(0.0, daily * 90 - announced)
+        counted.add(key)
+        ttm = _f(entry.get("ttm_income"))
+        if ttm is None:
+            incomplete.update(horizons)
+            continue
+        for days in horizons:
+            projected[days] += max(0.0, ttm * days / 365 - by_holding[days].get(key, 0.0))
 
-    forward_annual_income = announced_total + projected_annual
-    result["announced_income"] = round(announced_total, 2)
-    result["income_30d"] = round(announced_30d + projected_30d, 2)
-    result["income_90d"] = round(announced_90d + projected_90d, 2)
-    result["forward_annual_income"] = round(forward_annual_income, 2)
+    for days, key in ((30, "income_30d"), (90, "income_90d"), (365, "forward_annual_income")):
+        result[key] = round(projected[days], 2) if days not in incomplete else None
     result["income_by_month"] = income_by_month
     if next_date is not None:
         result["days_to_next"] = (next_date - today).days
 
     pv = _f(portfolio_value)
-    if pv and pv > 0:
-        result["forward_yield_percent"] = round(forward_annual_income / pv * 100, 2)
+    if pv and pv > 0 and 365 not in incomplete:
+        result["forward_yield_percent"] = round(projected[365] / pv * 100, 2)
     return result
 
 
@@ -1164,6 +1410,65 @@ def _value_series_points(payload: ValueSeriesPayload) -> list[tuple[str, float]]
     return sorted(dedup.items(), key=lambda point: point[0])
 
 
+def opening_valuation(
+    report: dict[str, Any],
+    series: ValueSeriesPayload,
+    today: date,
+    portfolio_currency: str,
+) -> float | None:
+    """Use an explicit opening value or the exact prior calendar day's closing value.
+
+    Daily date labels belong to the portfolio. Intraday timestamps, conflicting
+    values, and gaps cannot establish that day's close. Whole-portfolio history
+    cannot value a filtered report or a different reporting currency.
+    """
+    if (opening := _f(report.get("start_value"))) is not None:
+        return opening
+    if report.get("labels") or report.get("consolidated") or report.get("include_sales") is False:
+        return None
+    try:
+        start = date.fromisoformat(report["start_date"])
+    except KeyError, TypeError, ValueError:
+        return None
+    if start > today or start == date.min:
+        return None
+    target = (start - timedelta(days=1)).isoformat()
+    blocks = [report]
+    if isinstance(series, dict):
+        blocks.append(series)
+        if isinstance(nested := series.get("portfolio_value_data"), dict):
+            blocks.append(nested)
+    for block in blocks:
+        code = record_currency_code(block)
+        if code and code != portfolio_currency.upper():
+            return None
+        if block.get("portfolio_id") is not None and report.get("portfolio_id") is not None:
+            if str(block["portfolio_id"]) != str(report["portfolio_id"]):
+                return None
+    rows = value_series_data(series)
+    if isinstance(rows, dict):
+        item = rows.get(target)
+        rows = [{"date": target, **(item if isinstance(item, dict) else {"value": item})}]
+    if not isinstance(rows, list):
+        return None
+    values = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if (row.get("date") or row.get("timestamp") or row.get("as_at")) != target:
+            continue
+        point = row.get("in_portfolio_currency")
+        if not isinstance(point, dict):
+            point = row
+        code = record_currency_code(point)
+        if code and code != portfolio_currency.upper():
+            return None
+        if (value := _f(point.get("value"))) is None:
+            return None
+        values.add(value)
+    return values.pop() if len(values) == 1 else None
+
+
 def build_value_trend(series: ValueSeriesPayload) -> dict[str, Any]:
     """30-day portfolio value trend from the optional portfolio-value series.
 
@@ -1222,10 +1527,8 @@ def build_value_trend(series: ValueSeriesPayload) -> dict[str, Any]:
 def build_value_analytics(series: ValueSeriesPayload) -> dict[str, Any]:
     """Risk metrics derived from the daily portfolio value series.
 
-    Every figure here comes from a payload the integration already fetches for
-    the value-trend sensors, so it costs no extra request.  Sharesight's own
-    ``/benchmark`` report publishes a maximum drawdown for the *benchmark*;
-    this is the portfolio's own, computed the same way.
+    These metrics describe the portfolio balance series and include deposits and
+    withdrawals. Benchmark returns use a different series and methodology.
 
     * ``all_time_high`` / ``all_time_high_date`` - the peak in the window.
     * ``max_drawdown_percent`` - the largest peak-to-trough fall in the window.
@@ -1394,26 +1697,25 @@ def build_cgt_analytics(
 
 
 def build_label_allocation(
-    holdings_list: list[dict[str, Any]],
+    holdings_list: list[dict[str, Any]], portfolio_value: float | None = None
 ) -> list[dict[str, Any]]:
     """Value-weighted allocation across the labels assigned to holdings.
 
     Each holding in the V3 combined report may carry an inline ``labels`` array
     (``{id, name, color, ...}``); this sums holding value into each distinct
     label it carries and expresses that as a percentage of the WHOLE portfolio
-    value (all holdings, labelled or not).  Labels are non-exclusive, so a
+    value (all holdings and cash). Labels are non-exclusive, so a
     holding with several labels contributes to each and the percentages can sum
     to more than 100% — the figure is "share of portfolio value carrying this
     label".  Returns an empty list (so the caller can skip assignment) when no
     holding carries a label, and is fully tolerant of the field's absence.
     """
-    total = 0.0
+    total = _f(portfolio_value)
     buckets: dict[str, dict[str, Any]] = {}
     for holding in holdings_list or []:
         if not isinstance(holding, dict):
             continue
-        value = _f(holding.get("value")) or 0.0
-        total += value
+        value = _f(holding.get("value"))
         labels = holding.get("labels")
         if not isinstance(labels, list) or not labels:
             continue
@@ -1431,19 +1733,25 @@ def build_label_allocation(
                 continue
             seen_names.add(name)
             entry = buckets.setdefault(name, {"value": 0.0, "holding_count": 0})
-            entry["value"] += value
+            if value is None:
+                entry["value"] = None
+            elif entry["value"] is not None:
+                entry["value"] += value
             entry["holding_count"] += 1
 
     allocation: list[dict[str, Any]] = []
     for name, entry in buckets.items():
-        percentage = round(entry["value"] / total * 100, 2) if total else 0
+        value = entry["value"]
+        percentage = (
+            round(value / total * 100, 2) if value is not None and total and total > 0 else None
+        )
         allocation.append(
             {
                 "label": name,
-                "value": round(entry["value"], 2),
+                "value": round(value, 2) if value is not None else None,
                 "percentage": percentage,
                 "holding_count": entry["holding_count"],
             }
         )
-    allocation.sort(key=lambda item: item["value"], reverse=True)
+    allocation.sort(key=lambda item: (item["value"] is not None, item["value"]), reverse=True)
     return allocation

@@ -1,0 +1,3 @@
+# The first-party fixtures start with Home Assistant 2026.11.
+-r requirements_common.txt
+pytest-homeassistant-custom-component==0.13.371

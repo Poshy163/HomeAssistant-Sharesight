@@ -38,22 +38,11 @@
         },
         "abort": {
             "already_configured": "This Sharesight portfolio is already configured.",
-            "already_in_progress": "A Sharesight configuration is already in progress.",
-            "oauth_error": "OAuth authentication failed. Please try again.",
-            "oauth_unauthorized": "OAuth authorisation was denied. Please try again.",
-            "missing_credentials": "No application credentials configured. Please add Sharesight credentials first via Settings → Devices & Services → Application Credentials.",
-            "reauth_successful": "Re-authentication was successful.",
             "missing_configuration": "The Sharesight integration is not configured. Please follow the documentation to add an application credential.",
-            "oauth_implementation_unavailable": "The Sharesight application credential this entry was created with is no longer available.",
-            "authorize_url_timeout": "Timed out generating the Sharesight authorize URL.",
-            "no_url_available": "No URL available. Home Assistant needs a reachable external URL to complete the Sharesight OAuth flow.",
-            "oauth_timeout": "Timed out resolving the Sharesight OAuth token.",
-            "oauth_failed": "Sharesight rejected the credential. Check that the application credential you picked matches the account type you selected - a standard client ID is not valid on the developer sandbox, and vice versa.",
-            "user_rejected_authorize": "Sharesight authorization was declined.",
+            "oauth_unauthorized": "Sharesight rejected the credential. Check that the application credential you picked matches the account type you selected - a standard client ID is not valid on the developer sandbox, and vice versa.",
             "wrong_account": "That Sharesight login cannot see this portfolio. Re-authenticate with the account the portfolio belongs to.",
             "cannot_connect": "Could not verify the portfolio list with Sharesight. Try again when the service is reachable.",
-            "no_portfolios": "This Sharesight account has no portfolios available to the API.",
-            "portfolio_identity_immutable": "A portfolio is the identity of this entry and cannot be switched safely. Add the other portfolio as a new Sharesight entry."
+            "no_portfolios": "This Sharesight account has no portfolios available to the API."
         }
     },
     "options": {
@@ -66,14 +55,20 @@
                     "enable_lts_backfill": "Backfill portfolio value history into long-term statistics",
                     "auto_remove_stale_devices": "Automatically delete devices for sold holdings",
                     "enable_extended_performance": "Add 3 / 6 month and 1 / 3 / 5 year windows",
-                    "enable_holding_entities": "Create per-holding entities"
+                    "enable_holding_entities": "Create per-holding entities",
+                    "enable_custom_investment_maturity": "Show custom investment maturities",
+                    "enable_broker_allocation": "Show allocation by broker",
+                    "enable_index_comparison": "Compare 30-day return indices"
                 },
                 "data_description": {
                     "scan_interval": "How often Home Assistant polls the Sharesight API for this portfolio. Must be between 60 and 3600 seconds.",
                     "enable_lts_backfill": "On startup, import the full inception-to-today daily portfolio value series into the Portfolio value sensor's statistics. Requires the value-data endpoint to be available for your API access.",
                     "auto_remove_stale_devices": "When a holding is sold, a market exited or a cash account closed, delete its device and entities automatically once it has been gone from your portfolio for three consecutive updates. This also deletes those entities' recorded history. Leave this off to delete them yourself from the device page's three-dot menu.",
-                    "enable_extended_performance": "Fetch five extra performance windows on the slow poll tier and expose thirty entities on one Extended Performance device. Enabled by default; adds five requests per hour.",
-                    "enable_holding_entities": "Create the full per-holding entity family (about 31 entities per holding). Enabled by default. Turning it off stops creating this family without deleting existing entities or their history."
+                    "enable_extended_performance": "Fetch longer performance windows on the slow polling interval. Existing portfolios retain their setting.",
+                    "enable_holding_entities": "Create detailed sensors for each holding. New setups start with portfolio-level information.",
+                    "enable_custom_investment_maturity": "Fetch maturity dates for this portfolio’s custom investments for the calendar and optional sensors.",
+                    "enable_broker_allocation": "Fetch a grouped performance report every 12 updates for the value and portfolio weight of each broker.",
+                    "enable_index_comparison": "Compare the portfolio and its configured Sharesight benchmark on the same dates. Adds one index chart request every 12 updates when a benchmark is available."
                 }
             }
         }
@@ -143,6 +138,9 @@
             "benchmark_dividend_gain_percent": {
                 "name": "Benchmark Dividend Gain Percent"
             },
+            "benchmark_index": {
+                "name": "30-day benchmark return index"
+            },
             "benchmark_maximum_drawdown": {
                 "name": "Benchmark Maximum Drawdown"
             },
@@ -154,6 +152,12 @@
             },
             "benchmark_total_gain_percent": {
                 "name": "Benchmark Total Gain Percent"
+            },
+            "broker_value": {
+                "name": "{broker} value"
+            },
+            "broker_weight_percent": {
+                "name": "{broker} portfolio weight"
             },
             "capital_gain": {
                 "name": "Capital gain"
@@ -170,8 +174,20 @@
             "cash_balance": {
                 "name": "cash balance"
             },
+            "cash_currency_gain": {
+                "name": "Currency gain"
+            },
             "cash_drag": {
                 "name": "Cash Drag"
+            },
+            "cash_income": {
+                "name": "Income after fees"
+            },
+            "cash_total_gain": {
+                "name": "Total return"
+            },
+            "cash_total_gain_percent": {
+                "name": "Total return percentage"
             },
             "cash_transactions_count": {
                 "name": "Cash Transactions Count"
@@ -482,6 +498,9 @@
             "holding_ttm_income": {
                 "name": "ttm income"
             },
+            "holding_unconfirmed_transactions": {
+                "name": "Unconfirmed transactions"
+            },
             "holding_value": {
                 "name": "value"
             },
@@ -499,6 +518,9 @@
             },
             "income_next_90_days": {
                 "name": "Income Next 90 Days"
+            },
+            "index_difference": {
+                "name": "30-day return index difference"
             },
             "industry_count": {
                 "name": "Industry Count"
@@ -589,6 +611,9 @@
             },
             "last_trade_value": {
                 "name": "Last Trade Value"
+            },
+            "limited_holdings_count": {
+                "name": "Plan-limited holdings"
             },
             "market_annualised_return_percent": {
                 "name": "annualised return percent"
@@ -698,6 +723,9 @@
             "next_dividend_symbol": {
                 "name": "Next Dividend Symbol"
             },
+            "next_investment_maturity": {
+                "name": "Next investment maturity"
+            },
             "number_of_dividends": {
                 "name": "Number of Dividends"
             },
@@ -720,16 +748,16 @@
                 "name": "Portfolio Country"
             },
             "portfolio_current_drawdown": {
-                "name": "Current Drawdown"
+                "name": "Current Balance Drawdown"
             },
             "portfolio_days_since_high": {
-                "name": "Days Since High"
+                "name": "Days Since Highest Balance"
             },
             "portfolio_excess_return_vs_benchmark": {
                 "name": "Portfolio Excess Return vs Benchmark"
             },
             "portfolio_high_water_mark": {
-                "name": "High Water Mark"
+                "name": "Highest Portfolio Balance"
             },
             "portfolio_id": {
                 "name": "Portfolio ID"
@@ -737,8 +765,11 @@
             "portfolio_inception_date": {
                 "name": "Portfolio Inception Date"
             },
+            "portfolio_index": {
+                "name": "30-day portfolio return index"
+            },
             "portfolio_max_drawdown": {
-                "name": "Maximum Drawdown"
+                "name": "Maximum Balance Drawdown"
             },
             "portfolio_name": {
                 "name": "Portfolio Name"
@@ -756,13 +787,16 @@
                 "name": "Portfolio value"
             },
             "portfolio_volatility": {
-                "name": "Volatility (annualised)"
+                "name": "Balance Volatility (annualised)"
             },
             "positive_holdings_count": {
                 "name": "Positive Holdings Count"
             },
             "positive_holdings_percent": {
                 "name": "Positive Holdings Percent"
+            },
+            "price_timestamp_coverage": {
+                "name": "Price timestamp coverage"
             },
             "primary_currency": {
                 "name": "Primary Currency"
@@ -1079,6 +1113,12 @@
             "upcoming_dividends_count": {
                 "name": "Upcoming Dividends Count"
             },
+            "upcoming_maturities_30d": {
+                "name": "Maturities in the next 30 days"
+            },
+            "upcoming_maturities_90d": {
+                "name": "Maturities in the next 90 days"
+            },
             "update_interval_s": {
                 "name": "Update Interval (s)"
             },
@@ -1248,7 +1288,7 @@
     "services": {
         "get_portfolio_summary": {
             "name": "Get portfolio summary",
-            "description": "Return a headline summary for a Sharesight portfolio (value, period gains, top/worst movers, cash and trailing dividend income). Reads only data already held by the integration, so it makes no extra API request.",
+            "description": "Return portfolio value, period gains, daily and weekly holding contributors, overall movers, cash and trailing dividend income from the latest cached reports.",
             "fields": {
                 "config_entry_id": {
                     "name": "Config entry",
@@ -1262,7 +1302,7 @@
         },
         "get_holdings": {
             "name": "Get holdings",
-            "description": "Return the portfolio's holdings as a sortable, limitable list. Reads only data already held by the integration, so it makes no extra API request.",
+            "description": "Return cached holdings with their portfolio weights, capital, payout, currency and total gains, and unconfirmed transaction counts.",
             "fields": {
                 "config_entry_id": {
                     "name": "Config entry",
@@ -1274,7 +1314,7 @@
                 },
                 "sort_by": {
                     "name": "Sort by",
-                    "description": "Field to sort the holdings by."
+                    "description": "Sort symbols alphabetically or numeric fields from highest to lowest. Missing numeric values appear last."
                 },
                 "limit": {
                     "name": "Limit",
@@ -1298,7 +1338,7 @@
         },
         "generate_performance_report": {
             "name": "Generate performance report",
-            "description": "Fetch an on-demand Sharesight performance report for an arbitrary date range and grouping. This makes a single API request each time it is called.",
+            "description": "Fetch performance for a date range and grouping. Broker or currency grouping, label filters and benchmark comparisons use the V3 API.",
             "fields": {
                 "config_entry_id": {
                     "name": "Config entry",
@@ -1320,6 +1360,10 @@
                     "name": "Grouping",
                     "description": "Optional grouping axis passed through to the Sharesight report (e.g. market, industry_classification, investment_type)."
                 },
+                "custom_group_id": {
+                    "name": "Custom group ID",
+                    "description": "Select a group ID from Get custom groups when grouping by custom group."
+                },
                 "consolidated": {
                     "name": "Consolidated",
                     "description": "Consolidate holdings across sub-portfolios."
@@ -1327,6 +1371,14 @@
                 "include_sales": {
                     "name": "Include sales",
                     "description": "Include realised gains from fully-sold positions."
+                },
+                "labels": {
+                    "name": "Labels",
+                    "description": "Filter the report by exact Sharesight label names."
+                },
+                "benchmark_code": {
+                    "name": "Benchmark",
+                    "description": "Benchmark instrument and market, for example SPY.NYSE."
                 }
             }
         },
@@ -1390,7 +1442,7 @@
         },
         "get_instrument_price_history": {
             "name": "Get instrument price history",
-            "description": "Fetch one page of historical instrument prices for a held symbol over up to 366 days. Returns has_more when Sharesight indicates another page. Availability depends on the token entitlement.",
+            "description": "Fetch one bounded response of historical instrument prices for a held symbol over up to 366 days. has_more reflects a next link when supplied; false does not guarantee a complete or unsampled series. Availability depends on the token entitlement.",
             "fields": {
                 "config_entry_id": {
                     "name": "Config entry",
@@ -1427,6 +1479,190 @@
                     "description": "A Sharesight portfolio device to query instead of a config entry."
                 }
             }
+        },
+        "get_labels": {
+            "name": "Get portfolio labels",
+            "description": "Fetch label names, colors and portfolio or holding membership from the public V3 API. Omit label to list all labels, or provide its exact name to fetch one. This makes one on-demand read and does not change labels.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                },
+                "label": {
+                    "name": "Label name",
+                    "description": "Exact label name, including spaces and case. Omit to return all portfolio labels."
+                },
+                "consolidated": {
+                    "name": "Consolidated",
+                    "description": "Whether to include consolidated portfolios. Omit to use the Sharesight API default."
+                }
+            }
+        },
+        "export_raw_snapshot": {
+            "name": "Export raw snapshot",
+            "description": "Export cached Sharesight source responses with sensitive identity and authentication fields redacted. This action makes no API requests.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                }
+            }
+        },
+        "get_groups": {
+            "name": "Get custom groups",
+            "description": "List custom group IDs and names available to this portfolio.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                }
+            }
+        },
+        "get_performance_index": {
+            "name": "Get performance index",
+            "description": "Compare indexed portfolio and benchmark returns over a date range. Sharesight starts the index at 10,000 points.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                },
+                "start_date": {
+                    "name": "Start date",
+                    "description": "Report start date (YYYY-MM-DD)."
+                },
+                "end_date": {
+                    "name": "End date",
+                    "description": "Report end date (YYYY-MM-DD)."
+                },
+                "grouping": {
+                    "name": "Grouping",
+                    "description": "Optional grouping axis passed through to the Sharesight report (e.g. market, industry_classification, investment_type)."
+                },
+                "custom_group_id": {
+                    "name": "Custom group ID",
+                    "description": "Select a group ID from Get custom groups when grouping by custom group."
+                },
+                "consolidated": {
+                    "name": "Consolidated",
+                    "description": "Consolidate holdings across sub-portfolios."
+                },
+                "benchmark_code": {
+                    "name": "Benchmark",
+                    "description": "Use a code such as SPY.NYSE. With a benchmark, grouping defaults to ungrouped so Sharesight supplies both lines."
+                }
+            }
+        },
+        "get_historical_valuation": {
+            "name": "Get historical valuation",
+            "description": "Fetch the holdings, cash balances and group subtotals reported by Sharesight on a selected date.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                },
+                "balance_date": {
+                    "name": "Balance date",
+                    "description": "Date on which to value the portfolio."
+                },
+                "grouping": {
+                    "name": "Grouping",
+                    "description": "Optional grouping axis passed through to the Sharesight report (e.g. market, industry_classification, investment_type)."
+                },
+                "custom_group_id": {
+                    "name": "Custom group ID",
+                    "description": "Select a group ID from Get custom groups when grouping by custom group."
+                },
+                "consolidated": {
+                    "name": "Consolidated",
+                    "description": "Consolidate holdings across sub-portfolios."
+                },
+                "include_sales": {
+                    "name": "Include sales",
+                    "description": "Include realised gains from fully-sold positions."
+                }
+            }
+        },
+        "get_historical_diversity": {
+            "name": "Get historical diversity",
+            "description": "Fetch the values and percentage weights of portfolio holdings and groups on a selected date.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                },
+                "date": {
+                    "name": "Allocation date",
+                    "description": "Date on which to measure portfolio allocation."
+                },
+                "grouping": {
+                    "name": "Grouping",
+                    "description": "Optional grouping axis passed through to the Sharesight report (e.g. market, industry_classification, investment_type)."
+                },
+                "custom_group_id": {
+                    "name": "Custom group ID",
+                    "description": "Select a group ID from Get custom groups when grouping by custom group."
+                },
+                "consolidated": {
+                    "name": "Consolidated",
+                    "description": "Consolidate holdings across sub-portfolios."
+                }
+            }
+        },
+        "get_investment_maturities": {
+            "name": "Get investment maturities",
+            "description": "List the known maturity dates of this portfolio’s custom investments, ordered by date.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                }
+            }
+        },
+        "get_coupon_rates": {
+            "name": "Get coupon rates",
+            "description": "Read the interest rates and effective dates for one custom fixed-interest investment in the selected portfolio.",
+            "fields": {
+                "config_entry_id": {
+                    "name": "Config entry",
+                    "description": "The Sharesight config entry to query. Optional when only one portfolio is configured."
+                },
+                "device_id": {
+                    "name": "Device",
+                    "description": "A Sharesight portfolio device to query instead of a config entry."
+                },
+                "investment_code": {
+                    "name": "Investment code",
+                    "description": "The custom investment code assigned in Sharesight."
+                }
+            }
         }
     },
     "issues": {
@@ -1436,7 +1672,7 @@
         },
         "missing_application_credential": {
             "title": "Sharesight application credential is missing",
-            "description": "The application credential used by this {account_type} Sharesight entry is no longer available. Add a matching credential under Settings > Devices & services > Application credentials; the integration will retry setup automatically."
+            "description": "The application credential used by this {account_type} Sharesight entry is unavailable. Add a matching credential under Settings > Devices & services > Application credentials, then re-authenticate the entry when prompted. Temporary provider failures retry setup automatically."
         }
     },
     "device_automation": {
@@ -1492,14 +1728,42 @@
         "auth_error": {
             "message": "Sharesight rejected the stored credentials: {detail}"
         },
-        "credential_unavailable": {
-            "message": "No Sharesight {account_type} application credential is available."
-        },
         "invalid_history_range": {
             "message": "History requires start_date <= end_date, at most 366 days, and no future dates."
         },
+        "invalid_custom_group": {
+            "message": "Custom grouping requires grouping=custom_group and a positive integer custom_group_id."
+        },
         "ambiguous_symbol": {
-            "message": "Symbol is ambiguous; use CODE.MARKET to select the exchange."
+            "message": "More than one holding uses this symbol. Use MARKET:CODE or the holding_key returned by Get holdings."
+        },
+        "reversed_report_dates": {
+            "message": "The report end date must be on or after its start date."
+        },
+        "future_report_date": {
+            "message": "Choose today or an earlier date for a historical report."
+        },
+        "report_forbidden": {
+            "message": "Sharesight denied access to this report. Check the portfolio permissions and subscription."
+        },
+        "report_failed": {
+            "message": "Sharesight could not provide a usable response. Check integration diagnostics and retry."
+        },
+        "expired_snapshot": {
+            "message": "The last usable portfolio snapshot has expired. Wait for a successful refresh."
+        },
+        "investment_not_found": {
+            "message": "Enter a unique custom investment code belonging to the selected portfolio."
+        }
+    },
+    "system_health": {
+        "info": {
+            "configured_portfolios": "Configured portfolios",
+            "loaded_portfolios": "Loaded portfolios",
+            "degraded_portfolios": "Degraded portfolios",
+            "can_reach_api": "Sharesight API reachable",
+            "can_reach_edge_api": "Sharesight developer API reachable",
+            "last_successful_update": "Last successful update"
         }
     }
 }

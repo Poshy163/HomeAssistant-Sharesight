@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 import custom_components.sharesight as init_module
 from custom_components.sharesight import (
@@ -57,3 +60,35 @@ def test_previously_default_disabled_entities_are_reenabled(monkeypatch) -> None
     )
 
     assert updates == [("sensor.sharesight_niche", None)]
+
+
+@pytest.mark.parametrize(
+    ("composite", "owner", "should_update"),
+    [(False, "developer-entry", True), (True, "developer-entry", False), (False, "other", False)],
+)
+def test_developer_device_identity_migration_respects_single_owner(
+    monkeypatch, composite, owner, should_update
+) -> None:
+    """Do not rewrite another portfolio's device or a synthesized composite."""
+    device = SimpleNamespace(
+        id="device-id",
+        is_composite_device=composite,
+        config_entry_id=owner,
+        identifiers={(DOMAIN, "424242_portfolio")},
+    )
+    registry = SimpleNamespace(async_update_device=Mock())
+    monkeypatch.setattr(init_module.er, "async_get", lambda _hass: object())
+    monkeypatch.setattr(init_module.er, "async_entries_for_config_entry", lambda *_args: [])
+    monkeypatch.setattr(init_module.dr, "async_get", lambda _hass: registry)
+    monkeypatch.setattr(init_module.dr, "async_entries_for_config_entry", lambda *_args: [device])
+
+    init_module._migrate_developer_registry_identity(
+        object(), SimpleNamespace(entry_id="developer-entry"), "424242"
+    )
+
+    if should_update:
+        registry.async_update_device.assert_called_once_with(
+            "device-id", new_identifiers={(DOMAIN, "developer_424242_portfolio")}
+        )
+    else:
+        registry.async_update_device.assert_not_called()

@@ -10,11 +10,15 @@ key) so users can automate against a holding going ex.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from bisect import bisect_left, bisect_right
+from datetime import date, timedelta
+from hashlib import sha256
+from operator import attrgetter
 
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import analytics
 from .const import APP_VERSION
@@ -27,11 +31,11 @@ PARALLEL_UPDATES = 0
 
 def _payout_date(payout: dict) -> date | None:
     """Best-effort payment date for a payout entry."""
-    raw = payout.get("paid_on") or payout.get("date")
+    raw = analytics.payout_pay_date(payout)
     if not raw:
         return None
     try:
-        return datetime.strptime(str(raw)[:10], "%Y-%m-%d").date()
+        return date.fromisoformat(str(raw)[:10])
     except ValueError, TypeError:
         return None
 
@@ -43,21 +47,23 @@ def _ex_dividend_date(payout: dict) -> date | None:
     shape uses ``ex_date``); either can be an empty string when the company
     event has no ex date, which must be skipped rather than emitted (W5).
     """
-    raw = payout.get("goes_ex_on") or payout.get("ex_date")
+    raw = analytics.payout_ex_date(payout)
     if not raw:
         return None
     try:
-        return datetime.strptime(str(raw)[:10], "%Y-%m-%d").date()
+        return date.fromisoformat(str(raw)[:10])
     except ValueError, TypeError:
         return None
 
 
 def _payout_symbol(payout: dict) -> str:
     """Instrument symbol for a payout, mirroring the income sensors."""
-    return (
+    holding = payout.get("holding")
+    instrument = holding.get("instrument") if isinstance(holding, dict) else None
+    return str(
         payout.get("symbol")
         or payout.get("instrument_code")
-        or (payout.get("holding", {}) or {}).get("instrument", {}).get("code", "")
+        or (instrument.get("code") if isinstance(instrument, dict) else None)
         or payout.get("company_name", "")
         or "Dividend"
     )
@@ -81,6 +87,8 @@ class SharesightDividendCalendar(SharesightBaseEntity, CalendarEntity):
 
     _attr_icon = "mdi:hand-coin"
     _attr_translation_key = "dividends"
+    _event_sources: tuple | None = None
+    _events: list[CalendarEvent]
 
     def __init__(self, coordinator, portfolio_id, edge):
         super().__init__(coordinator, portfolio_id, edge)
@@ -92,30 +100,41 @@ class SharesightDividendCalendar(SharesightBaseEntity, CalendarEntity):
 
     @property
     def available(self) -> bool:
-        income = (self.coordinator.data or {}).get("income_report")
-        return (
-            super().available
-            and isinstance(income, dict)
-            and bool(income.get("payouts_available") or income.get("upcoming_payouts_available"))
+        data = self.coordinator.data or {}
+        income = data.get("income_report") or {}
+        return super().available and bool(
+            income.get("payouts_available")
+            or income.get("upcoming_payouts_available")
+            or isinstance(data.get("investment_maturities"), list)
         )
 
     def _build_events(self) -> list[CalendarEvent]:
-        income = (self.coordinator.data or {}).get("income_report", {})
-        if not isinstance(income, dict):
-            return []
-        payouts = (income.get("payouts", []) or []) + (income.get("upcoming_payouts", []) or [])
+        """Materialize the calendar once per changed source, shared by state and range queries."""
+        data = self.coordinator.data or {}
+        income = data.get("income_report") or {}
+        received = income.get("payouts") or []
+        upcoming = income.get("upcoming_payouts") or []
+        maturities = data.get("investment_maturities") or []
+        currency = self.coordinator.portfolio_currency
+        # The coordinator publishes new snapshots. Equal lists also cover a
+        # normal price update that reused the slower payout feeds.
+        sources = (received, upcoming, maturities, currency)
+        if self._event_sources == sources:
+            return self._events
 
         events: list[CalendarEvent] = []
         seen: set[tuple] = set()
-        for payout in payouts:
+        for payout in received + upcoming:
             if not isinstance(payout, dict):
+                continue
+            if str(payout.get("state") or payout.get("status") or "").lower() == "rejected":
                 continue
             symbol = _payout_symbol(payout)
             try:
                 amount_details = analytics.monetary_amount_details(
                     payout,
                     payout.get("amount", 0),
-                    self.coordinator.portfolio_currency,
+                    currency,
                 )
                 amount = amount_details["amount"] or 0.0
                 dedupe_amount = amount_details["native_amount"]
@@ -123,18 +142,32 @@ class SharesightDividendCalendar(SharesightBaseEntity, CalendarEntity):
                 amount = 0.0
                 dedupe_amount = payout.get("amount")
 
+            ident = payout.get("id")
+            if ident in (None, ""):
+                # Some pending announcements have no payout ID. Distinguish
+                # same-day payouts from different holdings without exposing
+                # the amount or symbol in the calendar UID.
+                fields = (
+                    payout.get("holding_id"),
+                    symbol,
+                    dedupe_amount,
+                    payout.get("currency_code"),
+                )
+                ident = sha256(repr(fields).encode()).hexdigest()[:24]
+            ident = str(ident)
+
             # Payment-date event: the received/announced payout on its pay date.
             day = _payout_date(payout)
             if day is not None:
                 # A payout paid today can appear in both the historic and the
                 # forward window — emit it once.
-                dedupe_key = (payout.get("id"), day, symbol, dedupe_amount)
+                dedupe_key = ("pay", ident, day)
                 if dedupe_key not in seen:
                     seen.add(dedupe_key)
 
                     summary = f"{symbol} dividend"
                     if amount:
-                        summary += f" {amount:.2f} {self.coordinator.portfolio_currency}"
+                        summary += f" {amount:.2f} {currency}"
 
                     description_parts = [payout.get("company_name") or symbol]
                     state = payout.get("state") or payout.get("status")
@@ -150,6 +183,7 @@ class SharesightDividendCalendar(SharesightBaseEntity, CalendarEntity):
                             end=day + timedelta(days=1),
                             summary=summary,
                             description="\n".join(str(p) for p in description_parts if p),
+                            uid=f"{self._resource_id}_pay_{ident}_{day.isoformat()}",
                         )
                     )
 
@@ -160,19 +194,13 @@ class SharesightDividendCalendar(SharesightBaseEntity, CalendarEntity):
             # stable, distinct uid.  Payouts with no ex date are skipped.
             ex_day = _ex_dividend_date(payout)
             if ex_day is not None:
-                ex_dedupe = (
-                    "ex",
-                    payout.get("id"),
-                    ex_day,
-                    symbol,
-                    dedupe_amount,
-                )
+                ex_dedupe = ("ex", ident, ex_day)
                 if ex_dedupe not in seen:
                     seen.add(ex_dedupe)
 
                     ex_summary = f"{symbol} ex-dividend"
                     if amount:
-                        ex_summary += f" {amount:.2f} {self.coordinator.portfolio_currency}"
+                        ex_summary += f" {amount:.2f} {currency}"
 
                     ex_parts = [
                         payout.get("company_name") or symbol,
@@ -185,9 +213,6 @@ class SharesightDividendCalendar(SharesightBaseEntity, CalendarEntity):
                     if ex_state:
                         ex_parts.append(f"State: {ex_state}")
 
-                    ident = payout.get("id")
-                    if ident is None:
-                        ident = symbol or "unknown"
                     uid = f"{self._resource_id}_exdiv_{ident}_{ex_day.isoformat()}"
 
                     events.append(
@@ -200,22 +225,48 @@ class SharesightDividendCalendar(SharesightBaseEntity, CalendarEntity):
                         )
                     )
 
+        for investment in maturities:
+            if not isinstance(investment, dict) or investment.get("id") in (None, ""):
+                continue
+            try:
+                day = date.fromisoformat(investment.get("maturity_date"))
+            except ValueError, TypeError:
+                continue
+            key = ("maturity", str(investment["id"]), day)
+            if key in seen:
+                continue
+            seen.add(key)
+            name = investment.get("name") or investment.get("code") or "Investment"
+            events.append(
+                CalendarEvent(
+                    start=day,
+                    end=day + timedelta(days=1),
+                    summary=f"{name} matures",
+                    uid=f"{self._resource_id}_maturity_{investment['id']}",
+                )
+            )
         events.sort(key=lambda ev: ev.start)
+        self._event_sources = sources
+        self._events = events
         return events
 
     @property
     def event(self) -> CalendarEvent | None:
-        """Today's or the next upcoming dividend."""
-        today = self.coordinator.current_date
-        for ev in self._build_events():
-            if ev.end > today:
-                return ev
-        return None
+        """Return today's or the next all-day event, including maturities."""
+        today = dt_util.now().date()
+        events = self._build_events()
+        index = bisect_left(events, today, key=attrgetter("start"))
+        return events[index] if index < len(events) else None
 
     async def async_get_events(self, hass, start_date, end_date) -> list[CalendarEvent]:
         """Return all dividend events overlapping the requested window."""
-        window_start = start_date.date() if isinstance(start_date, datetime) else start_date
-        window_end = end_date.date() if isinstance(end_date, datetime) else end_date
+        if start_date >= end_date:
+            return []
+        events = self._build_events()
+        first = bisect_left(events, dt_util.as_local(start_date).date(), key=attrgetter("start"))
+        last = bisect_right(events, dt_util.as_local(end_date).date(), key=attrgetter("start"))
         return [
-            ev for ev in self._build_events() if ev.start < window_end and ev.end > window_start
+            ev
+            for ev in events[first:last]
+            if ev.start_datetime_local < end_date and ev.end_datetime_local > start_date
         ]

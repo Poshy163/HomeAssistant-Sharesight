@@ -1,11 +1,8 @@
 """Root test configuration.
 
-Deliberately free of Home Assistant imports.  ``pytest-homeassistant-custom-
-component`` pulls in ``homeassistant.runner``, which imports ``fcntl``, and
-``homeassistant.util.resource``, which imports ``resource`` - neither exists on
-Windows.  Keeping this file HA-free means the pure-logic suites (dates,
-analytics, the endpoint plan, the poll simulation, the description checks)
-still run anywhere::
+The Home Assistant pytest fixtures import POSIX-only modules such as
+``fcntl``. Keeping this file independent of the plugin allows the portable
+suites to run on Windows::
 
     PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest --ignore=tests/ha
 

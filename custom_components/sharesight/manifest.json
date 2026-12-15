@@ -4,10 +4,16 @@
   "after_dependencies": [
     "recorder"
   ],
+  "categories": [
+    "finance"
+  ],
   "codeowners": [
     "@Poshy163"
   ],
   "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
   "dependencies": [
     "application_credentials"
   ],
@@ -22,5 +28,5 @@
   "requirements": [
     "SharesightAPI==1.6.0"
   ],
-  "version": "2.4.0"
+  "version": "2.8.1"
 }

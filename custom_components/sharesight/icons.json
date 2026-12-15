@@ -64,6 +64,9 @@
       "benchmark_dividend_gain_percent": {
         "default": "mdi:hand-coin"
       },
+      "benchmark_index": {
+        "default": "mdi:chart-line"
+      },
       "benchmark_maximum_drawdown": {
         "default": "mdi:trending-down"
       },
@@ -75,6 +78,12 @@
       },
       "benchmark_total_gain_percent": {
         "default": "mdi:speedometer"
+      },
+      "broker_value": {
+        "default": "mdi:briefcase-outline"
+      },
+      "broker_weight_percent": {
+        "default": "mdi:chart-pie"
       },
       "capital_gain": {
         "default": "mdi:cash-plus"
@@ -91,8 +100,20 @@
       "cash_balance": {
         "default": "mdi:cash"
       },
+      "cash_currency_gain": {
+        "default": "mdi:currency-usd"
+      },
       "cash_drag": {
         "default": "mdi:cash-100"
+      },
+      "cash_income": {
+        "default": "mdi:cash-plus"
+      },
+      "cash_total_gain": {
+        "default": "mdi:finance"
+      },
+      "cash_total_gain_percent": {
+        "default": "mdi:percent"
       },
       "cash_transactions_count": {
         "default": "mdi:bank-transfer"
@@ -403,6 +424,9 @@
       "holding_ttm_income": {
         "default": "mdi:hand-coin"
       },
+      "holding_unconfirmed_transactions": {
+        "default": "mdi:clipboard-alert-outline"
+      },
       "holding_value": {
         "default": "mdi:cash"
       },
@@ -420,6 +444,9 @@
       },
       "income_next_90_days": {
         "default": "mdi:hand-coin"
+      },
+      "index_difference": {
+        "default": "mdi:chart-timeline-variant"
       },
       "industry_count": {
         "default": "mdi:factory"
@@ -510,6 +537,9 @@
       },
       "last_trade_value": {
         "default": "mdi:cash-fast"
+      },
+      "limited_holdings_count": {
+        "default": "mdi:lock-outline"
       },
       "market_annualised_return_percent": {
         "default": "mdi:percent"
@@ -619,6 +649,9 @@
       "next_dividend_symbol": {
         "default": "mdi:calendar-arrow-right"
       },
+      "next_investment_maturity": {
+        "default": "mdi:calendar-clock"
+      },
       "number_of_dividends": {
         "default": "mdi:hand-coin"
       },
@@ -658,6 +691,9 @@
       "portfolio_inception_date": {
         "default": "mdi:calendar-start"
       },
+      "portfolio_index": {
+        "default": "mdi:chart-line"
+      },
       "portfolio_max_drawdown": {
         "default": "mdi:trending-down"
       },
@@ -684,6 +720,9 @@
       },
       "positive_holdings_percent": {
         "default": "mdi:trending-up"
+      },
+      "price_timestamp_coverage": {
+        "default": "mdi:clock-check-outline"
       },
       "primary_currency": {
         "default": "mdi:cash"
@@ -999,6 +1038,12 @@
       },
       "upcoming_dividends_count": {
         "default": "mdi:calendar-arrow-right"
+      },
+      "upcoming_maturities_30d": {
+        "default": "mdi:calendar-month"
+      },
+      "upcoming_maturities_90d": {
+        "default": "mdi:calendar-range"
       },
       "update_interval_s": {
         "default": "mdi:timer-cog"

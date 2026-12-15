@@ -88,34 +88,32 @@ class SharesightBaseEntity(CoordinatorEntity[SharesightCoordinator]):
         URL, leaving the name/model strings untouched.
 
         Every device except the portfolio hub is nested under it via
-        ``via_device`` so the fleet forms a tree on the HA device page.  The hub
+        ``via_device_id`` so the fleet forms a tree on the HA device page. The hub
         (``{portfolio_id}_portfolio``) is the tree root and must not reference
-        itself, so it is the one device that gets no ``via_device``.
+        itself, so it is the one device that gets no ``via_device_id``.
         """
         hub_identifier = f"{self._resource_id}_portfolio"
-        device_info = DeviceInfo(
+        device_link: dict[str, str] = {}
+        # HA resolves the hub link when the referencing device is created, so
+        # __init__.async_setup_entry ensures the hub device exists before any
+        # platform adds entities (guaranteeing this reference always resolves).
+        if identifier != hub_identifier:
+            hub = dr.async_get(self.coordinator.hass).async_get_device_by_identifier(
+                (DOMAIN, hub_identifier), self.coordinator.entry.entry_id
+            )
+            if hub is not None:
+                device_link["via_device_id"] = hub.id
+        # Keyword construction supports both the pre-2026.11 TypedDict and the
+        # 2026.11 dataclass without its deprecated mapping compatibility layer.
+        # Omit an unresolved link: None would clear an existing registry link.
+        return DeviceInfo(
             entry_type=DeviceEntryType.SERVICE,
             identifiers={(DOMAIN, identifier)},
             configuration_url=self._configuration_url,
             model=model,
             name=name,
+            **device_link,
         )
-        # HA resolves ``via_device`` only when the referencing device is created
-        # and never backfills a link to a hub registered later, so
-        # __init__.async_setup_entry ensures the hub device exists before any
-        # platform adds entities (guaranteeing this reference always resolves).
-        if identifier != hub_identifier:
-            # 2026.8 deprecates the tuple form and removes it in 2027.8. Keep a
-            # feature-gated fallback for the declared 2026.7.4 minimum.
-            if "via_device_id" in DeviceInfo.__annotations__:
-                hub = dr.async_get(self.coordinator.hass).async_get_device_by_identifier(
-                    (DOMAIN, hub_identifier), self.coordinator.entry.entry_id
-                )
-                if hub is not None:
-                    device_info["via_device_id"] = hub.id
-            else:  # pragma: no cover - exercised on older supported HA cores
-                device_info["via_device"] = (DOMAIN, hub_identifier)
-        return device_info
 
     def _service_device_info(self, group: str, label: str, model_suffix: str) -> DeviceInfo:
         """Build the standard ``Sharesight[ Edge ]<label>`` service device.

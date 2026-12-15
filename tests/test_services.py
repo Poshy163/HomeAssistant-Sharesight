@@ -9,14 +9,77 @@ from unittest.mock import AsyncMock
 
 from homeassistant.exceptions import ServiceValidationError
 import pytest
+import voluptuous as vol
 
 from custom_components.sharesight import services
 
 
 @pytest.fixture
+def performance_coordinator(monkeypatch):
+    coordinator = SimpleNamespace(
+        is_locked_out=False,
+        async_generate_performance_report=AsyncMock(return_value={"value": 123}),
+    )
+    monkeypatch.setattr(services, "_resolve_coordinator", lambda *_: coordinator)
+    return coordinator
+
+
+@pytest.mark.parametrize("group_id", [123, "123", 123.0])
+def test_custom_group_report_validates_and_forwards_the_id(performance_coordinator, group_id):
+    data = services.GENERATE_PERFORMANCE_REPORT_SCHEMA(
+        {
+            "start_date": "2026-08-01",
+            "end_date": "2026-08-31",
+            "grouping": "custom_group",
+            "custom_group_id": group_id,
+        }
+    )
+    result = asyncio.run(services._generate_performance_report(None, SimpleNamespace(data=data)))
+    assert result == {"value": 123}
+    performance_coordinator.async_generate_performance_report.assert_awaited_once_with(
+        "2026-08-01",
+        "2026-08-31",
+        grouping="custom_group",
+        custom_group_id=123,
+        consolidated=None,
+        include_sales=None,
+    )
+
+
+@pytest.mark.parametrize("group_id", [0, -1, "abc", "1.5", 1.5, True, None])
+def test_custom_group_id_schema_rejects_invalid_identifiers(group_id):
+    with pytest.raises(vol.Invalid):
+        services.GENERATE_PERFORMANCE_REPORT_SCHEMA(
+            {
+                "start_date": "2026-08-01",
+                "end_date": "2026-08-31",
+                "grouping": "custom_group",
+                "custom_group_id": group_id,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        {"grouping": "custom_group"},
+        {"custom_group_id": 123},
+        {"grouping": "market", "custom_group_id": 123},
+        {"grouping": "custom_group", "custom_group_id": 1.5},
+        {"grouping": "custom_group", "custom_group_id": 0},
+    ],
+)
+def test_incomplete_custom_group_controls_fail_before_io(performance_coordinator, controls):
+    call = SimpleNamespace(data={"start_date": "2026-08-01", "end_date": "2026-08-31", **controls})
+    with pytest.raises(ServiceValidationError):
+        asyncio.run(services._generate_performance_report(None, call))
+    performance_coordinator.async_generate_performance_report.assert_not_awaited()
+
+
+@pytest.fixture
 def history_coordinator(monkeypatch):
     coordinator = SimpleNamespace(
-        current_date=date(2026, 9, 7),
+        portfolio_today=lambda: date(2026, 9, 7),
         is_locked_out=False,
         data={
             "holdings": {
@@ -258,3 +321,33 @@ def test_export_raw_snapshot_falls_back_to_current_data_after_a_hot_reload(monke
     assert result["value_series"] == {"data": []}
     assert "benchmark" not in result
     assert "benchmark" in result["unavailable"]
+
+
+def test_received_income_requires_complete_currency_coverage_for_its_own_window():
+    first, last = date(2026, 1, 1), date(2026, 8, 31)
+    report = {
+        "payouts_available": True,
+        "payouts": [
+            {"paid_on": "2025-01-01", "amount": 1000},
+            {"paid_on": "2026-04-02", "amount": 0, "currency_code": "AUD"},
+        ],
+    }
+    assert services._received_income(report, first, last, "AUD") == 0
+    report["payouts"].append({"paid_on": "2026-04-03", "amount": 10, "currency_code": "USD"})
+    assert services._received_income(report, first, last, "AUD") is None
+    report["payouts"][-1]["exchange_rate"] = 0.5
+    assert services._received_income(report, first, last, "AUD") == 20
+    report["payouts_available"] = False
+    assert services._received_income(report, first, last, "AUD") is None
+
+
+def test_holding_lookup_accepts_market_or_stable_identity_for_duplicate_tickers():
+    rows = [
+        {"holding_id": 11, "instrument": {"id": 13, "code": "ABC", "market_code": "ASX"}},
+        {"holding_id": 22, "instrument": {"id": 23, "code": "ABC", "market_code": "LSE"}},
+    ]
+    coordinator = SimpleNamespace(data={"holdings": {"holdings": rows}})
+    for value in ("holding:22", "instrument:23", "LSE:ABC", "ABC.LSE"):
+        assert services._resolve_instrument(coordinator, value) == (23, 22, "ABC")
+    with pytest.raises(ServiceValidationError, match="ambiguous"):
+        services._resolve_instrument(coordinator, "ABC")

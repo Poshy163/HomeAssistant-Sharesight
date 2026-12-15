@@ -27,14 +27,89 @@ Monitor your [Sharesight](https://www.sharesight.com/) investment portfolio dire
 - All-time performance & forward income — lifetime value/return including sold positions, plus projected forward dividend income and yield
 - Value-trend & label sensors — 7-day / 30-day portfolio value change (with a sparkline series), plus value and portfolio share per Sharesight label
 - Supports both standard and Edge (developer) API accounts
-- Risk metrics — portfolio maximum drawdown, current drawdown, high-water mark, days since high and annualised volatility, all derived locally from the daily value series
+- Portfolio balance history with drawdown, high-water mark and annualised volatility, including the effect of deposits and withdrawals
 - Allocation by currency and by asset type, alongside the existing market, sector, industry and label breakdowns
 - Tax-loss harvesting figures for Australian portfolios — harvestable unrealised loss, loss-parcel count, claimable loss and the CGT concession rate
 - Optional longer performance windows — 3 month, 6 month, 1 / 3 / 5 year
 - Honest staleness reporting — a **Data Stale** binary sensor and an accurate "Last Successful Update", so you can tell held-over numbers from live ones
 - Multiple portfolio support — add the integration once per portfolio
 
+**Compatibility:** Home Assistant 2026.10.0 or later. Device metadata is also ready
+for the `DeviceInfo` dataclass introduced in 2026.11. The integration declares the
+**Finance** catalog category and includes local Sharesight brand images.
+
 ---
+
+## Upgrading to 2.8.1
+
+Home Assistant can show your main portfolio after validating its details,
+the portfolio list and the current performance report. Other periods, cash
+activity, tax reports and comparison data load in the background. Some
+entities may briefly show unknown during startup. Diagnostics report the
+time to first setup, normal reports and optional comparisons separately under
+`coordinator.startup_seconds` as `setup`, `normal_ready` and `ready`. Dated
+opening values may finish independently. Check `opening_values_pending`,
+`startup_pending`, `stale_sources` and
+`source_age_seconds` before using a partial snapshot in an automation.
+
+Existing options carry over. The two new report options are off by default.
+Enable either under **Settings → Devices & services → Sharesight → Configure**.
+Broker value and weight appear on the Diversity device. The Benchmark device
+compares two indices on a common observation date over the last 30 calendar
+days. Both start at 10,000 points. The difference is in index points, distinct
+from the existing percentage return sensors. A benchmark must be configured
+in Sharesight. Each option adds at most one report to a normal slow refresh.
+
+Cash accounts can expose income after fees, currency gain, total return and
+return percentage when supplied by Sharesight. These additional sensors and
+the next maturity date and 30/90-day maturity counts are disabled by default.
+Enable the ones you need in the entity registry. The maturity sensors also
+require the custom investment option. Existing cash devices keep their IDs
+when the account match is unambiguous. The registry also offers optional
+per-holding unconfirmed transaction counts, a plan-limited holdings count and
+price timestamp coverage. Brokerage for closed positions uses each holding ID
+to look up the currency in the all-time report. Ambiguous fees stay unknown.
+
+Cached summary, holdings and income actions include a `freshness` object.
+An expired snapshot or a failed action now raises a Home Assistant error.
+Review scripts that checked a top-level `error` field. Partial report results
+can still contain errors for individual sections.
+
+## Upgrading to 2.6
+
+Existing portfolios keep their per-holding and extended-performance settings.
+New installations start with both options off. You can enable either under
+**Settings → Devices & services → Sharesight → Configure**. Dividend coverage
+includes payments still outstanding after their ex-date. The integration merges
+forward payment-date and ex-date queries, adding one V2 payouts read every 12 polls.
+Foreign dividends use portfolio currency consistently, and metrics without
+the necessary cash or exchange-rate data can show as unknown.
+
+Automatic device cleanup counts fresh source responses. Matching existing
+holdings retain their Home Assistant identity when the provider supplies a
+stable holding ID. A legacy ticker that matches two listings keeps its original
+history. Each listing gets its own entity for future readings. For actions
+that take a holding, use the exchange-qualified ticker (such as `ASX:ABC`)
+when the same symbol trades on more than one market.
+
+The login-link and raw financial export actions require
+administrator access. Check any dashboard or script that requests these actions
+on behalf of a signed-in user.
+
+## Upgrading to 2.5
+
+**Home Assistant 2026.10.0 or later is required.** Version 2.5 uses the current
+device ownership APIs and Home Assistant's translated OAuth setup errors and
+shared config-flow messages. A missing or rejected credential now follows
+Home Assistant's retry or reauthentication decision, with account-specific
+guidance retained in Repairs. Existing device identifiers, entity IDs, history
+and portfolio nesting are preserved.
+
+The new `sharesight.get_labels` response action reads label names, colors and
+holding/portfolio membership using the newly public V3 label endpoints. It runs
+only when called. It does not add background polling or modify your labels.
+See the [October API review](docs/api-review-2026-10-22.md) for verified upstream
+changes and other existing API capabilities.
 
 ## Upgrading to 2.3
 
@@ -62,7 +137,7 @@ Monitor your [Sharesight](https://www.sharesight.com/) investment portfolio dire
 
 - **Per-holding entities became an explicit option.** The family adds about 35
   entities per live holding (roughly 875 entities for a 25-holding portfolio),
-  so it can be switched off under **Configure**. It is on by default, and
+  so it can be switched off under **Configure**. It defaulted on in 2.2, and
   config-entry minor-version migration records the historical enabled setting
   for upgraded entries, keeping every existing entity, entity ID, automation
   and recorder history intact.
@@ -119,12 +194,11 @@ reconfiguration is needed — but several sensors will start reporting different
   `include_sales=true`, preferring V3 and falling back to the equivalent V2
   route only for a route/version mismatch.
 - **Options:** *Create per-holding entities* and *Add 3/6 month and 1/3/5 year
-  windows*. Both are on by default so a fresh entry surfaces everything the API
-  offers; upgraded entries keep the setting they already had.
+  windows*. These options originally defaulted on. Since 2.6 they default off
+  for new installations. Upgraded entries keep their previous settings.
 - **Portfolio identity is protected:** switching an existing entry to another
   portfolio would mint different device/entity identities and risk duplicate
-  history, so Reconfigure explains that the other portfolio must be added as a
-  separate Sharesight entry.
+  history. Add the other portfolio as a separate Sharesight entry.
 
 ### Behaviour
 
@@ -145,9 +219,8 @@ reconfiguration is needed — but several sensors will start reporting different
   reproduce the entire payload, including the account holder's name; it now
   reports bounded summaries instead of copying raw financial records.
 
-**Minimum Home Assistant version is now 2026.7.4.** This is the first Home
-Assistant release whose `aiohttp` 3.14.3 requirement matches SharesightAPI
-1.5.0.
+Version 2.1 raised the minimum to Home Assistant 2026.7.4, whose `aiohttp`
+requirement matched SharesightAPI 1.5.0. Version 2.5 requires 2026.10.0 or later.
 
 ---
 
@@ -159,7 +232,7 @@ Assistant release whose `aiohttp` 3.14.3 requirement matches SharesightAPI
 - **Names now derive from device + entity.** Entities use Home Assistant's modern naming: the displayed name is the **device name plus the entity name** (e.g. the *Sharesight Portfolio 123* device's value sensor now reads as "Sharesight Portfolio 123 Portfolio value"). This makes names consistent and translatable, and is why friendly names look different after upgrading even though the entity IDs did not move.
 - **Nested device tree.** The per-category devices (Daily Performance, Holdings, Income, each market, each holding, Watchlist, Analytics, …) now nest **under the portfolio hub device** using Home Assistant's device-parent link. Open the portfolio device and you'll see the whole fleet as a tree instead of ~25 flat, separately-listed devices.
 - **Diagnostics categorisation.** Low-signal metadata sensors (portfolio ID, update interval, access level, price-updated timestamps, "return is annualised", …) are now tagged as **Diagnostic**. They move into the *Diagnostic* section of their device and out of the main sensor list — they remain fully available and recordable.
-- **Everything is enabled and visible by default.** New entries expose every supported entity and performance family. You can still disable an individual entity or switch off an optional family in the integration's Options if you prefer a smaller setup.
+- **Choose the data you need.** The [options table](#options) lists the defaults for new entries. You can also disable individual entities.
 
 No reconfiguration is required: update, restart Home Assistant, and the devices re-parent and rename themselves on the next load. Because this changes displayed names and device organisation, it ships as a **major** version bump (2.0.0).
 
@@ -199,28 +272,29 @@ Once API access is enabled, create the application:
 
 ## Installation
 
-### Option A: HACS (Recommended)
+### Home Assistant 2026.11 and later
 
-1. Open [HACS](https://hacs.xyz/docs/setup/download) in Home Assistant
-2. Go to **Integrations** → click the **⋮** menu (top right) → **Custom Repositories**
-3. Add this repository URL with category **Integration**:
-   ```
-   https://github.com/Poshy163/HomeAssistant-Sharesight
-   ```
-4. Go to **HACS** → **Integrations** → **Explore & Download Repositories** → search for **Sharesight** → **Download**
-5. **Restart Home Assistant**
+1. Open **Settings > Marketplace** and search for **Sharesight**.
+2. Select **Install**. On a fresh installation, the Marketplace opens the Sharesight setup flow immediately.
+3. Choose your account type and follow the prompts to connect your Sharesight application and select a portfolio. Restart Home Assistant after installing an update if prompted.
 
-### Option B: Manual
+### Home Assistant 2026.10
 
-1. Download or clone this repository
-2. Copy the `custom_components/sharesight` folder into your Home Assistant `custom_components/` directory
-3. **Restart Home Assistant**
+1. Open **HACS**, search for **Sharesight**, then select **Download**.
+2. Restart Home Assistant and open **Settings > Devices & services > Add integration > Sharesight**.
+
+### Manual installation
+
+1. Download the integration version you want to install.
+2. Copy `custom_components/sharesight` into your Home Assistant `custom_components/` directory.
+3. Restart Home Assistant and open **Settings > Devices & services > Add integration > Sharesight**.
 
 ---
 
 ## Setup
 
-After installation and restart:
+If the Marketplace opens the Sharesight setup flow, follow its prompts. To add
+the application credentials and start setup manually, use these steps.
 
 1. In Home Assistant, go to **Settings** → **Devices & Services** → **Application Credentials**
 2. Click **Add Application Credentials** and select **Sharesight**
@@ -257,7 +331,7 @@ All sensors are organized into separate HA devices by category. Data refreshes e
 | Cost Basis | Total amount invested |
 | Unrealised Gain / Percent | Paper profit/loss on open positions |
 | Annualised Return Percent | Annualised total return |
-| Portfolio Start Value | Portfolio value at inception |
+| Portfolio Start Value | Opening value when supplied by Sharesight |
 | Value Change 7d / 30d | Portfolio value change over the last 7 / 30 days; the 30-day sensor carries the daily value series as a `series` attribute for ApexCharts / sparkline cards |
 | Portfolio ID, User ID, Primary Currency, Portfolio Name, Financial Year End | Diagnostic info |
 
@@ -266,14 +340,14 @@ All sensors are organized into separate HA devices by category. Data refreshes e
 |--------|-------------|
 | Daily Change Amount / Percent | Today's total change |
 | Daily Capital / Currency / Dividend Gain (+ Percent) | Breakdown of today's change |
-| Daily Start Value / End Value | Opening and current value today |
+| Daily Start Value / End Value | Reported opening and current value today |
 
 ### Weekly Performance
 | Sensor | Description |
 |--------|-------------|
 | Weekly Change Amount / Percent | This week's total change |
 | Weekly Capital / Currency / Dividend Gain (+ Percent) | Breakdown of this week's change |
-| Weekly Start Value / End Value | Monday open and current value |
+| Weekly Start Value / End Value | Reported opening and current value for the week |
 
 ### Financial Year
 | Sensor | Description |
@@ -281,7 +355,7 @@ All sensors are organized into separate HA devices by category. Data refreshes e
 | FY Change Amount / Percent | Financial year total change |
 | FY Capital / Currency / Dividend Gain (+ Percent) | Breakdown of FY change |
 | FY Annualised Return Percent | Annualised return for the FY |
-| FY Start Value / End Value | Start-of-FY and current value |
+| FY Start Value / End Value | Reported opening and current value for the financial year |
 
 ### Per-Market (one device per exchange, e.g. ASX, NYSE, LSE)
 | Sensor | Description |
@@ -328,8 +402,8 @@ the separate market-metadata endpoint.
 | Dividends Last 30 Days / YTD / Last 12 Months / Previous Year | Period-bucketed dividend totals |
 | Dividends Received (Cash) | Actual dividends paid into cash accounts |
 | Dividend Yield Percent (current / TTM) | Yield on portfolio value |
-| Upcoming Dividends Count | Payouts with future ex-dividend dates |
-| Next Dividend (Date / Amount / Symbol) | Soonest upcoming dividend |
+| Upcoming Dividends Count | Announced payouts awaiting payment, including those past their ex-date |
+| Next Dividend (Date / Amount / Symbol) | Earliest upcoming payment date, using the ex-date when payment date is absent |
 | DRP Reinvestment Count | Dividends reinvested via DRP |
 | Total Gross Dividend Income | Pre-tax dividend total |
 | Total Resident / Non-Resident Withholding Tax | Withholding tax aggregates |
@@ -399,21 +473,32 @@ the separate market-metadata endpoint.
 | Weighted P/E | Value-weighted price/earnings ratio (holdings that report a P/E) |
 | Foreign Currency Exposure | Share of portfolio value held in non-base currencies |
 | Cash Drag | Cash as a percent of total portfolio value |
-| Stale Price Count | Holdings whose Sharesight price hasn't refreshed recently |
+| Stale Price Count | Holdings with a price timestamp more than three days old. The `price_timestamp_coverage_percent` attribute shows what percentage of holdings had a usable timestamp. |
 
-### Risk (derived locally from the daily value series)
+Opening-value sensors use an explicit opening valuation or the exact prior-day
+close for an unfiltered portfolio. If the chart skips that date, the integration
+requests a dated valuation in the background for enabled day, week, month,
+financial-year and calendar-year opening sensors. Matching dates share one
+request. Up to five additional requests run per portfolio day or entry reload,
+through the shared request gate. The integration checks the portfolio, date
+and any currency returned, and never requests a pre-inception valuation.
+Missing or ambiguous values stay unknown. The all-time opening can remain
+unknown when Sharesight omits it. Deposits and withdrawals prevent inferring
+an opening value from the ending balance and reported gain.
+
+### Portfolio balance history
+
 | Sensor | Description |
 |--------|-------------|
-| Maximum Drawdown | Largest peak-to-trough fall in the window (%) |
-| Current Drawdown | How far below the peak the portfolio sits right now (0% at a new high) |
-| High Water Mark | The peak value in the window |
-| Days Since High | Days since that peak was set |
-| Volatility (annualised) | Standard deviation of the period returns, annualised from the series' own spacing |
+| Maximum Balance Drawdown | Largest peak-to-trough fall in balance during the window (%) |
+| Current Balance Drawdown | How far the current balance sits below its peak (%) |
+| Highest Portfolio Balance | Peak balance in the window |
+| Days Since Highest Balance | Days since that peak |
+| Balance Volatility (annualised) | Variation in balance changes scaled by the spacing of the observations |
 
-> The window is whatever the value series covers — about 45 days by default.
-> The **Benchmark** device carries Sharesight's own *Benchmark Maximum
-> Drawdown* and *Benchmark Return Over Drawdown* alongside these, so you can
-> compare like for like.
+Deposits and withdrawals affect these figures. The source window normally
+covers about 45 days. For a comparison of investment performance over a common
+period, use the `sharesight.get_performance_index` action.
 
 ### All-Time Performance (including sold positions)
 | Sensor | Description |
@@ -451,7 +536,7 @@ Derived from already-fetched data, these flags give you something concrete to au
 
 ### Per-Holding (one device per open position)
 
-Created while *Create per-holding entities* is on (the default). The device is
+Created when *Create per-holding entities* is enabled. The device is
 named after the instrument's code, and the sensors below are joined by the
 extras in the next table.
 
@@ -549,13 +634,16 @@ installations; nothing here needs to be understood to use the integration.
 | **Poll interval (seconds)** | 300 | How often the portfolio is refreshed. Clamped to 60–3600; the shared request gate coordinates loaded portfolios against Sharesight's documented rate and concurrency limits |
 | **Backfill portfolio value history** | On | Imports the source points returned by the inception-to-today value endpoint, which may thin older history. Also imports recent 7/30-day percentage changes from the detailed recent series when a real baseline exists. Preserves existing samples and currency metadata. Does not reconstruct historical drawdown, high-water marks, volatility, holdings, allocation, tax, fundamentals or watchlist values |
 | **Automatically delete devices for sold holdings** | Off | See [Deleting stale devices](#deleting-stale-devices) |
-| **Create per-holding entities** | On | Adds about 35 entities per live holding. Turning it off stops creating that family without deleting existing entities or their history |
-| **Add 3/6 month and 1/3/5 year windows** | On | Adds locally named performance sensors for five additional windows on the slow tier |
+| **Create per-holding entities** | Off for new portfolios | Adds about 35 entities per open holding. Existing entries retain their setting. |
+| **Add 3/6 month and 1/3/5 year windows** | Off for new portfolios | Adds performance sensors for five additional windows. Existing entries retain their setting. |
+| **Show custom investment maturities** | Off | Show all-day maturity events and register optional next-date and 30/90-day count sensors. |
+| **Show allocation by broker** | Off | Add value and weight sensors for each broker from the grouped performance report. |
+| **Compare 30-day return indices** | Off | Add portfolio index, benchmark index and point difference with an observation date. |
 
 ### Extended performance windows
 
-With the option on, five more devices appear. Each carries change amount and
-percent, capital gain and percent, and dividend gain and percent.
+With the option on, the Extended Performance device shows change amount and
+percent, capital gain and percent, and dividend gain and percent for five windows.
 
 | Device | Window |
 |--------|--------|
@@ -608,18 +696,40 @@ Full detail, including the exact parameters and the documented-vs-actual field
 discrepancies, is in
 [docs/sharesight-api-reference.md](docs/sharesight-api-reference.md). The
 [complete endpoint usage inventory](docs/endpoint-usage.md) accounts for every
-one of the 49 V2 and 105 V3 method/path combinations.
+one of the 49 V2 and 104 V3 method/path combinations in the November definitions.
 
 ---
 
 ## Services
 
-The integration registers ten **response services** — they return data rather than change state. Call them with `response_variable` in a script/automation, or tick **Return response** in **Developer Tools → Actions**. Each targets a portfolio via `config_entry_id` or `device_id`; both are optional when only one portfolio is configured.
+The integration registers 17 response actions. Use `response_variable` in a
+script or automation, or select **Return response** in **Tools → Actions**.
+Select the portfolio with `config_entry_id` or `device_id`. Both fields are
+optional when only one portfolio is configured. A signed-in user must have
+read access to every entity in the selected entry. Login links, raw exports
+and consolidated reports require administrator access. Automations running as
+Home Assistant retain access.
+
+### On-demand reports and investment maturities
+
+| Action | Inputs | Response |
+|---|---|---|
+| `sharesight.get_groups` | Portfolio target | Custom grouping IDs and names assigned to that portfolio |
+| `sharesight.get_performance_index` | `start_date`, `end_date`. Optional grouping, custom group, benchmark and consolidation | Dates and labelled lines of index values. Sharesight starts the comparison at 10,000. Supplying a benchmark without a grouping selects `ungrouped`. |
+| `sharesight.get_historical_valuation` | `balance_date`. Optional grouping, custom group, consolidation and sold holdings | Sharesight's dated valuation report, including its holdings and cash breakdown |
+| `sharesight.get_historical_diversity` | `date`. Optional grouping, custom group and consolidation | The asset allocation report for the selected day |
+| `sharesight.get_investment_maturities` | Portfolio target | Dated custom investments, ordered by maturity |
+| `sharesight.get_coupon_rates` | Portfolio target and `investment_code` | Coupon rate history for one custom investment matched to this portfolio. Runs on demand. |
+
+These actions make requests when called. Enabling the maturity calendar adds
+a periodic request and displays all-day events in the existing Dividends
+calendar. Report access depends on the connected Sharesight application and
+portfolio.
 
 ### Holding value and instrument price history
 
 `sharesight.get_holding_value_history` and `sharesight.get_instrument_price_history`
-fetch history for a currently held symbol (use `CODE.MARKET` for ambiguous codes). Both require `symbol`, `start_date` and
+fetch history for a currently held symbol. For a ticker on multiple exchanges, supply `MARKET:CODE`, `CODE.MARKET`, or the `holding_key` from `sharesight.get_holdings`. Both require `symbol`, `start_date` and
 `end_date`, plus the usual optional portfolio target. The inclusive range must
 be at most 366 days and cannot extend beyond today.
 
@@ -642,9 +752,11 @@ holding history into HA statistics.
 
 Use the same fields with `sharesight.get_instrument_price_history` to receive
 `prices`, `count`, `currency` and `has_more`. Price rows retain the source OHLC,
-volume and last-traded fields. Only one page is requested. `has_more: true`
-means the result is incomplete; narrow the requested dates. The integration
-does not follow arbitrary pagination URLs.
+volume and last-traded fields. Only one bounded response is requested. Sharesight
+documents a sampled series with a default of 1000 points, rather than page or
+cursor controls. `has_more` reflects a next link when supplied; `false` does not
+guarantee a complete or unsampled series. The integration does not follow
+arbitrary next URLs.
 
 Both actions make an on-demand request through the shared request budget and
 cooldown controls. An entitlement or endpoint failure returns an `error` and
@@ -658,10 +770,40 @@ optional `config_entry_id` or `device_id`. Unlike `get_portfolio_summary`, this
 performs a fresh request. The endpoint is entitlement-dependent; a refusal is
 returned as an error without disrupting normal polling.
 
+### `sharesight.get_labels`
+
+Fetch label metadata from the public V3 API:
+
+```yaml
+action: sharesight.get_labels
+data:
+  label: Long term        # optional; omit to list every label
+  consolidated: false     # optional; omit to use the API default
+response_variable: portfolio_labels
+```
+
+The collection response contains `labels`; a named lookup contains `label`.
+Both preserve API transaction and link metadata. Label fields include `id`,
+`name`, `color`, `holding_ids` and `portfolio_ids`, where supplied. Use the exact
+name, including spaces and case. Exact names `.` and `..` can only be retrieved
+through the full collection because the client normalizes those URL segments.
+
+This action makes one read through the shared request budget and cooldowns;
+it adds no polling and does not modify labels. Endpoint errors remain error
+responses rather than empty successful results. Availability depends on the
+application's V3 access. Existing label-allocation sensors continue to derive
+their values from the performance report's embedded holding labels.
+
 ### `sharesight.get_portfolio_summary`
 
 Headline value, period gains, top/worst movers, cash and trailing dividend
 income, read from the coordinator's existing data.
+
+`contributors.day` and `contributors.week` identify the holdings with the highest
+and lowest total gain in portfolio currency for each period. Each period includes
+its report dates and the number of holdings with a usable gain (`ranked_count`).
+The existing `top_mover` and `worst_mover` fields use capital gain over the main
+report period.
 
 ```yaml
 action: sharesight.get_portfolio_summary
@@ -692,10 +834,15 @@ currency: AUD
 The portfolio's holdings as a sortable, limitable list, read from the
 coordinator's existing data.
 
+Each holding includes its portfolio weight, unconfirmed transaction count, and
+capital, payout, currency and total gains in both portfolio currency and percent.
+Portfolio weight uses the total portfolio value including cash. A missing gain
+is returned as `null`.
+
 ```yaml
 action: sharesight.get_holdings
 data:
-  sort_by: capital_gain      # value | capital_gain | capital_gain_percent | symbol (default value)
+  sort_by: total_gain        # highest total gain first, default is value
   limit: 5                   # optional
 response_variable: holdings
 ```
@@ -773,7 +920,9 @@ response_variable: snapshot
 Fetches an on-demand performance report for an arbitrary date range and
 grouping. It prefers the public V3 route, retries the canonical V2 equivalent
 only after an explicit API-version rejection, and returns the same flat report
-shape whichever version answers.
+shape whichever version answers. Broker and currency grouping use the V3 route.
+Choose `broker` to see a subtotal for each assigned broker. Sharesight places
+holdings without an assigned broker in its uncategorised group.
 
 ```yaml
 action: sharesight.generate_performance_report
@@ -786,7 +935,17 @@ data:
 response_variable: report
 ```
 
-Response: the Sharesight performance report — `value`, `capital_gain(_percent)`, `payout_gain(_percent)`, `currency_gain(_percent)`, `total_gain(_percent)`, `start_date` / `end_date`, plus grouped `holdings` / `sub_totals`. The V3 `report` envelope and flat V2 response are normalised to this flat contract. On an API failure the response is `{ error: "..." }` rather than raising.
+Response: the Sharesight performance report — `value`, `capital_gain(_percent)`, `payout_gain(_percent)`, `currency_gain(_percent)`, `total_gain(_percent)`, `start_date` / `end_date`, plus grouped `holdings` / `sub_totals`. The V3 `report` envelope and flat V2 response are normalised to this flat contract. A failed report raises a Home Assistant error.
+
+For custom grouping, set `grouping: custom_group` and `custom_group_id: 123`,
+using a positive ID from `sharesight.get_groups`.
+The ID is required for custom grouping and rejected for other groupings.
+The action passes it through on both V3 and the supported V2 fallback; it does
+not fetch or poll the group list.
+
+For a V3 report you can also supply `labels: ["Income", "Long-term"]` and
+`benchmark_code: "SPY.NYSE"`. If V3 rejects the request, the action returns
+the failure so the result always reflects the filters you selected.
 
 ### `sharesight.get_instrument_fundamentals`
 
@@ -821,7 +980,7 @@ Each block is returned only if its call succeeded; a gated or unreachable call c
 
 ### `sharesight.get_login_link`
 
-Returns a **single-sign-on URL** that logs straight into the Sharesight account — no email/password prompt. The link is valid for about one minute, and this endpoint is exempt from the API rate limit.
+Requires a Home Assistant administrator for user-initiated calls. Returns a **single-sign-on URL** that logs straight into the Sharesight account — no email/password prompt. The link is valid for about one minute, and this endpoint is exempt from the API rate limit.
 
 ```yaml
 action: sharesight.get_login_link
@@ -834,7 +993,7 @@ Response:
 login_url: "https://api.sharesight.com/users/sign_in?signon-token=..."
 ```
 
-> ⚠️ **Treat the returned URL like a password.** Anyone who opens it lands in a fully logged-in Sharesight session. The integration never logs it at any level, and neither should your automation — if you surface it (e.g. in a mobile notification or a dashboard button) do so knowingly and rely on its ~one-minute expiry. On failure the response is `{ login_url: null, error: "..." }`.
+> ⚠️ **Treat the returned URL like a password.** Anyone who opens it lands in a fully logged-in Sharesight session. The integration never logs it at any level, and neither should your automation — if you surface it (e.g. in a mobile notification or a dashboard button) do so knowingly and rely on its ~one-minute expiry. Failed requests raise a Home Assistant error.
 
 ---
 
@@ -856,17 +1015,18 @@ transaction feed has no historical FX rate with which to convert them safely.
 
 The event types are also exposed as pick-from-the-UI device triggers below.
 
-Example automation (state trigger on the event entity):
+Example automation using Home Assistant's event-received trigger:
 
 ```yaml
 automation:
   - alias: Notify on confirmed trade
     triggers:
-      - trigger: state
-        entity_id: event.sharesight_activity_123456
-    conditions:
-      - condition: template
-        value_template: "{{ trigger.to_state.attributes.event_type == 'trade_confirmed' }}"
+      - trigger: event.received
+        target:
+          entity_id: event.sharesight_activity_123456
+        options:
+          event_type:
+            - trade_confirmed
     actions:
       - action: notify.mobile_app_phone
         data:
@@ -906,7 +1066,8 @@ Entity IDs: `button.sharesight_refresh_<portfolio_id>` and `button.sharesight_re
 
 - **One coordinator, three tiers.** Every entity reads from a single shared
   poll — no sensor ever talks to Sharesight on its own. The headline value and
-  the day/week windows refresh on **every** poll; the financial-year,
+  the day/week windows refresh on **every** poll. At startup, those windows
+  load after the main portfolio. The financial-year,
   year-to-date, one-month, all-time and value-series requests refresh **every
   12th poll** (≈ hourly at the 5-minute default), on a cold start, or when the
   financial year rolls over; and optional endpoints back off independently.

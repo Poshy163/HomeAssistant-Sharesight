@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from homeassistant.const import Platform
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION, Platform
 
 # Default coordinator poll interval — users can override via the options flow
 # (CONF_SCAN_INTERVAL).  Five minutes balances freshness with the 360/minute
@@ -46,13 +46,19 @@ DEFAULT_ENABLE_LTS_BACKFILL = True
 # the slow tier. They add five requests per hour at the default interval and
 # expose about 30 entities.
 CONF_ENABLE_EXTENDED_PERFORMANCE = "enable_extended_performance"
-DEFAULT_ENABLE_EXTENDED_PERFORMANCE = True
+DEFAULT_ENABLE_EXTENDED_PERFORMANCE = False
 
-# Per-holding entities are the biggest contributor to entity count (roughly 31
-# per holding), but remain enabled by default so a new integration exposes the
-# complete portfolio without hidden families.
+# Existing entries retain their preferences during migration.
 CONF_ENABLE_HOLDING_ENTITIES = "enable_holding_entities"
-DEFAULT_ENABLE_HOLDING_ENTITIES = True
+DEFAULT_ENABLE_HOLDING_ENTITIES = False
+
+CONF_ENABLE_BROKER_ALLOCATION = "enable_broker_allocation"
+CONF_ENABLE_INDEX_COMPARISON = "enable_index_comparison"
+DEFAULT_ENABLE_BROKER_ALLOCATION = False
+DEFAULT_ENABLE_INDEX_COMPARISON = False
+
+CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY = "enable_custom_investment_maturity"
+DEFAULT_ENABLE_CUSTOM_INVESTMENT_MATURITY = False
 
 # How long the coordinator may keep serving the previous payload before it
 # admits defeat.  Below this, a blip is smoothed over and sensors hold their
@@ -129,6 +135,13 @@ SHARESIGHT_RATE_LIMIT_COOLDOWN = timedelta(minutes=1)
 # will recover without restarting HA.
 OPTIONAL_ENDPOINT_COOLDOWN = timedelta(hours=1)
 OPTIONAL_ENDPOINT_MAX_BACKOFF = timedelta(hours=6)
+
+
+def issue_entry_scope(entry_id: str) -> dict[str, str]:
+    """Core added config-entry ownership of Repairs in 2026.11."""
+    if (MAJOR_VERSION, MINOR_VERSION) >= (2026, 11):
+        return {"config_entry_id": entry_id}
+    return {}
 
 
 def portfolio_resource_id(portfolio_id: object, account_type: str) -> str:

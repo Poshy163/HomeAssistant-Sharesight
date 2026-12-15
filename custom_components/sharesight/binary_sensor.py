@@ -22,6 +22,7 @@ from .const import APP_VERSION
 from .coordinator import SharesightCoordinator
 from .data import SharesightConfigEntry
 from .entity import SharesightBaseEntity
+from .sensor import _unconfirmed_count
 
 PARALLEL_UPDATES = 0
 
@@ -80,6 +81,8 @@ class SharesightDataStale(SharesightBaseEntity, BinarySensorEntity):
             "fetched_at": fetched_at.isoformat() if fetched_at else None,
             "age_seconds": int(age.total_seconds()) if age else None,
             "reason": self.coordinator.degraded_reason,
+            "startup_pending": getattr(self.coordinator, "startup_pending", False),
+            "stale_sources": sorted(getattr(self.coordinator, "stale_sources", ())),
         }
 
     @property
@@ -136,26 +139,21 @@ class SharesightUnconfirmedTransactions(SharesightBaseEntity, BinarySensorEntity
             "portfolio", f"Portfolio {portfolio_id}", "Portfolio"
         )
 
-    def _count(self) -> int:
-        data = self.coordinator.data or {}
-        report_holdings = (data.get("report") or {}).get("holdings") or []
-        total = 0
-        for holding in report_holdings:
-            if not isinstance(holding, dict):
-                continue
-            val = holding.get("number_of_unconfirmed_transactions", 0)
-            if val:
-                try:
-                    total += int(val)
-                except ValueError, TypeError:
-                    pass
-        return total
-
     @property
     def is_on(self) -> bool | None:
-        if not self.coordinator.data:
+        """An incomplete list can prove a pending item exists, but cannot prove zero."""
+        report = (self.coordinator.data or {}).get("report")
+        rows = report.get("holdings") if isinstance(report, dict) else None
+        if not isinstance(rows, list):
             return None
-        return self._count() > 0
+        unknown = False
+        for row in rows:
+            count = _unconfirmed_count(row) if isinstance(row, dict) else None
+            if count:
+                return True
+            if count is None:
+                unknown = True
+        return None if unknown else False
 
     @property
     def available(self) -> bool:
@@ -197,16 +195,13 @@ class SharesightDividendImminent(SharesightBaseEntity, BinarySensorEntity):
                 continue
             if today_iso <= str(ex)[:10] <= horizon:
                 return True
-        return False
+        if income.get("upcoming_ex_dates_available", income.get("upcoming_payouts_available")):
+            return False
+        return None
 
     @property
     def available(self) -> bool:
-        income = self._income_report()
-        return (
-            super().available
-            and income is not None
-            and bool(income.get("upcoming_payouts_available"))
-        )
+        return super().available and self.is_on is not None
 
 
 class SharesightApiDegraded(SharesightBaseEntity, BinarySensorEntity):

@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import date, datetime, timedelta
 import logging
 import math
@@ -6,6 +7,7 @@ from time import monotonic
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import CURRENCY_DOLLAR
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -14,8 +16,11 @@ from homeassistant.util import slugify
 from . import analytics
 from .const import (
     APP_VERSION,
+    CONF_ENABLE_BROKER_ALLOCATION,
+    CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY,
     CONF_ENABLE_EXTENDED_PERFORMANCE,
     CONF_ENABLE_HOLDING_ENTITIES,
+    CONF_ENABLE_INDEX_COMPARISON,
     DEFAULT_ENABLE_EXTENDED_PERFORMANCE,
     DEFAULT_ENABLE_HOLDING_ENTITIES,
     DOMAIN,
@@ -28,10 +33,13 @@ from .enum import (
     ALL_HOLDING_DESCRIPTIONS,
     ANALYTICS_SENSOR_DESCRIPTIONS,
     BENCHMARK_SENSOR_DESCRIPTIONS,
+    BROKER_SENSOR_DESCRIPTIONS,
     CASH_SENSOR_DESCRIPTIONS,
     EXTENDED_SENSOR_DESCRIPTIONS,
+    INDEX_SENSOR_DESCRIPTIONS,
     LABEL_SENSOR_DESCRIPTIONS,
     MARKET_SENSOR_DESCRIPTIONS,
+    MATURITY_SENSOR_DESCRIPTIONS,
     SECTOR_SENSOR_DESCRIPTIONS,
     SENSOR_DESCRIPTIONS,
     TAX_SENSOR_DESCRIPTIONS,
@@ -66,34 +74,66 @@ def _slug_symbol(value):
     return slug.strip("_")
 
 
-def _watchlist_instruments_for_discovery(data, cap=WATCHLIST_INSTRUMENT_CAP):
-    """Distinct (code, currency_code) tuples for watchlist-instrument sensors.
+def _watchlist_index(coordinator):
+    """Index this watchlist snapshot once; retain only unambiguous legacy names."""
+    data = coordinator.data.get("watchlist")
+    rows = data.get("watchlist") if isinstance(data, dict) else None
+    cached = getattr(coordinator, "_watchlist_index_cache", None)
+    if cached is not None and rows is cached[0]:
+        return cached[1], cached[2]
+    listings = {}
+    aliases = {}
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        instrument = row.get("instrument") or {}
+        if not isinstance(instrument, dict):
+            continue
+        code = instrument.get("code") or row.get("code")
+        if not isinstance(code, str) or not code:
+            continue
+        instrument_id = instrument.get("id") or row.get("instrument_id")
+        qualified = analytics.market_qualified_symbol(row)
+        key = f"instrument:{instrument_id}" if instrument_id is not None else qualified or code
+        # A repeated fallback key cannot identify two separate prices.
+        if instrument_id is None and key in listings:
+            aliases[key] = None
+        listings.setdefault(key, row)
+        for alias in {code, _slug_symbol(code), qualified} - {None}:
+            if aliases.setdefault(alias, key) != key:
+                aliases[alias] = None
+    for alias, owner in aliases.items():
+        if owner is None:
+            listings.pop(alias, None)
+    coordinator._watchlist_index_cache = (rows, listings, aliases)
+    return listings, aliases
 
-    Reads the V3 watchlist.json items already fetched by the coordinator,
-    de-duplicates by instrument code, and stops after ``cap`` instruments (W1).
-    currency_code comes from the item's price currency so the price sensor can
-    render in the instrument's own currency; it is None when absent.
-    """
-    if not isinstance(data, dict):
-        return []
-    watchlist_data = data.get("watchlist", {})
-    items = watchlist_data.get("watchlist", []) if isinstance(watchlist_data, dict) else []
-    out: list[tuple[str, str | None]] = []
-    seen: set[str] = set()
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        instrument = item.get("instrument") or {}
-        code = instrument.get("code") or item.get("code")
-        if not code or code in seen:
-            continue
-        seen.add(code)
-        price = item.get("price") or {}
-        currency = (price.get("currency") or {}).get("code")
-        out.append((str(code), currency))
-        if len(out) >= cap:
-            break
-    return out
+
+def _watchlist_currency(row):
+    price = row.get("price") or {}
+    if not isinstance(price, dict):
+        return None
+    currency = price.get("currency")
+    currency = currency.get("code") if isinstance(currency, dict) else currency
+    return currency if isinstance(currency, str) and currency else None
+
+
+def _holding_index(coordinator):
+    """Share a lookup across all sensors reading the same current holdings list."""
+    data = coordinator.data.get("holdings")
+    rows = data.get("holdings") if isinstance(data, dict) else None
+    cached = getattr(coordinator, "_holding_index_cache", None)
+    if cached is not None and rows is cached[0]:
+        return cached[1]
+    rows_for_lookup = rows if isinstance(rows, list) else []
+    index = {key: row for row in rows_for_lookup if (key := analytics.holding_identity(row))}
+    for alias, key in analytics.holding_aliases(rows_for_lookup).items():
+        if key is not None:
+            index[alias] = index[key]
+        else:
+            index.pop(alias, None)
+    coordinator._holding_index_cache = (rows, index)
+    return index
 
 
 # Per-holding descriptions whose value is denominated in the INSTRUMENT's own
@@ -127,6 +167,26 @@ def _finite_float(value):
     except TypeError, ValueError:
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def _unconfirmed_count(holding):
+    """A plan-limited or incomplete holding is not evidence of zero transactions."""
+    value = _finite_float(holding.get("number_of_unconfirmed_transactions"))
+    return int(value) if value is not None and value >= 0 and value.is_integer() else None
+
+
+def _trades_for_metrics(coordinator):
+    """Share the filtered snapshot across portfolio metrics and their attributes."""
+    envelope = coordinator.data.get("trades")
+    rows = envelope.get("trades") if isinstance(envelope, dict) else None
+    if not isinstance(rows, list) or "error" in envelope:
+        return None
+    cached = getattr(coordinator, "_booked_trades_cache", None)
+    if cached is not None and cached[0] is rows:
+        return cached[1]
+    booked = analytics.executed_trades(rows)
+    coordinator._booked_trades_cache = (rows, booked)
+    return booked
 
 
 def _holding_sensor_currency(description, instrument_currency: str, portfolio_currency: str) -> str:
@@ -176,12 +236,12 @@ def _weight_percent(part, total):
     return round(part / total * 100, 2)
 
 
-def _get_holding_gain(h):
+def _get_holding_gain(h, default=None):
     """Get the gain of a holding, trying multiple field names."""
     for field in ("capital_gain", "gain", "total_gain", "unrealised_gain"):
         if (value := _finite_float(h.get(field))) is not None:
             return value
-    return 0.0
+    return default
 
 
 def _get_holding_gain_percent(h):
@@ -217,13 +277,12 @@ def _get_largest_holding(holdings_data):
 
     try:
         largest = max(holdings, key=_get_holding_value)
-        portfolio_value = _finite_float(holdings_data.get("value"))
-        if portfolio_value is None:
-            portfolio_value = 1.0
-        largest_value = _get_holding_value(largest)
-        percent = (largest_value / portfolio_value * 100) if portfolio_value else 0
+        largest_value = _get_holding_value(largest, default=None)
+        if largest_value is None:
+            return None
+        percent = _weight_percent(largest_value, holdings_data.get("value"))
         symbol = _get_holding_symbol(largest)
-        return {"symbol": symbol, "value": largest_value, "percent": round(percent, 2)}
+        return {"symbol": symbol, "value": largest_value, "percent": percent}
     except (ValueError, TypeError, KeyError) as e:
         _LOGGER.debug("Could not calculate largest holding: %s", e)
         return None
@@ -239,7 +298,7 @@ def _get_top_gain_holding(holdings_data):
         return None
 
     try:
-        top = max(holdings, key=_get_holding_gain)
+        top = max((h for h in holdings if _get_holding_gain(h) is not None), key=_get_holding_gain)
         symbol = _get_holding_symbol(top)
         gain_pct = _get_holding_gain_percent(top)
         return {"symbol": symbol, "amount": _get_holding_gain(top), "percent": gain_pct}
@@ -258,7 +317,9 @@ def _get_worst_gain_holding(holdings_data):
         return None
 
     try:
-        worst = min(holdings, key=_get_holding_gain)
+        worst = min(
+            (h for h in holdings if _get_holding_gain(h) is not None), key=_get_holding_gain
+        )
         symbol = _get_holding_symbol(worst)
         gain_pct = _get_holding_gain_percent(worst)
         return {"symbol": symbol, "amount": _get_holding_gain(worst), "percent": gain_pct}
@@ -275,7 +336,9 @@ def _get_smallest_holding(holdings_data):
     if not holdings:
         return None
     try:
-        smallest = min(holdings, key=_get_holding_value)
+        smallest = min(
+            (h for h in holdings if _get_holding_value(h, None) is not None), key=_get_holding_value
+        )
         smallest_value = _get_holding_value(smallest)
         return {
             "symbol": _get_holding_symbol(smallest),
@@ -285,16 +348,49 @@ def _get_smallest_holding(holdings_data):
         return None
 
 
-def _find_holding_by_symbol(holdings_list, symbol):
-    """Find a holding dict by its instrument code/symbol."""
-    for h in holdings_list:
-        if _get_holding_symbol(h) == symbol:
-            return h
-    return None
+def _migrate_holding_registry(hass, entry, prefix, symbol, identity):
+    """Move a single-ticker device and its entities without breaking their history."""
+    _migrate_item_registry(hass, entry, prefix, "holding", symbol, identity)
+
+
+def _migrate_item_registry(hass, entry, prefix, family, name, identity):
+    """Rekey an unambiguous device in place and retain entity IDs and user choices."""
+    old = f"{prefix}_{family}_{name}"
+    new = f"{prefix}_{family}_{identity}"
+    if old == new:
+        return
+    devices = dr.async_get(hass)
+    legacy = devices.async_get_device_by_identifier((DOMAIN, old), entry.entry_id)
+    if legacy is None or legacy.is_composite_device or legacy.config_entry_id != entry.entry_id:
+        return
+    if devices.async_get_device_by_identifier((DOMAIN, new), entry.entry_id) is not None:
+        return
+    entities = er.async_get(hass)
+    # The old cash sensor recipe omitted the device family from its unique ID.
+    old_uid = old if family == "holding" else f"{prefix}_{name}"
+    new_uid = new if family == "holding" else f"{prefix}_{identity}"
+    migrations = []
+    for row in er.async_entries_for_device(entities, legacy.id, include_disabled_entities=True):
+        if row.platform != DOMAIN or row.config_entry_id != entry.entry_id:
+            continue
+        if row.unique_id.startswith(f"{old_uid}_") and (
+            family == "holding" or row.unique_id.endswith(f"_cash_accounts_{APP_VERSION}")
+        ):
+            new_id = new_uid + row.unique_id[len(old_uid) :]
+            if entities.async_get_entity_id("sensor", DOMAIN, new_id) is not None:
+                return
+            migrations.append((row.entity_id, new_id))
+    for entity_id, new_id in migrations:
+        entities.async_update_entity(entity_id, new_unique_id=new_id)
+    devices.async_update_device(
+        legacy.id, new_identifiers=(legacy.identifiers - {(DOMAIN, old)}) | {(DOMAIN, new)}
+    )
 
 
 def _get_income_summary(income_data, report_data=None):
     """Get income report summary."""
+    if isinstance(income_data, dict) and income_data.get("payouts_available") is False:
+        return {"total_income": None, "dividend_count": None}
     if isinstance(income_data, dict) and "total_income" in income_data:
         # An explicit unknown from normalization must not fall through to a
         # mixed-currency sum or an open-holdings-only report return.
@@ -303,45 +399,28 @@ def _get_income_summary(income_data, report_data=None):
             "total_income": income_data["total_income"],
             "dividend_count": len(payouts) if isinstance(payouts, list) else None,
         }
-    # First try from dedicated income_report data (full API response)
-    if income_data and "error" not in income_data:
-        try:
-            # Use explicit None checks instead of 'or' chains (0 is a valid value)
-            total_income = None
-            for field in ("total_income", "total", "total_dividend", "payout_gain"):
-                val = income_data.get(field)
-                if val is not None:
-                    total_income = val
-                    break
+    return {"total_income": None, "dividend_count": None}
 
-            payouts = income_data.get("payouts", [])
 
-            if total_income is None and payouts:
-                try:
-                    amounts = (_finite_float(p.get("amount")) for p in payouts)
-                    total_income = sum(amount for amount in amounts if amount is not None)
-                except ValueError, TypeError:
-                    pass
-
-            # If we still don't have total_income, try from report_data
-            if total_income is None and report_data:
-                val = report_data.get("payout_gain")
-                if val is not None:
-                    total_income = val
-
-            return {"total_income": total_income, "dividend_count": len(payouts) if payouts else 0}
-        except (TypeError, KeyError) as e:
-            _LOGGER.debug("Error in _get_income_summary from income_data: %s", e)
-
-    # Fallback: try to extract payout info from report data
-    if report_data:
-        try:
-            payout_gain = report_data.get("payout_gain")
-            return {"total_income": payout_gain, "dividend_count": 0}
-        except TypeError, KeyError:
-            pass
-
-    return {"total_income": None, "dividend_count": 0}
+def _upcoming_payments(income_data, today):
+    """Index upcoming payments by pay date, falling back to ex-date for undated payments."""
+    unique = {}
+    for payout in (income_data.get("payouts") or []) + (income_data.get("upcoming_payouts") or []):
+        if not isinstance(payout, dict):
+            continue
+        day = analytics.payout_pay_date(payout) or analytics.payout_ex_date(payout)
+        if not day or day[:10] < today.isoformat():
+            continue
+        key = payout.get("id")
+        if key is None:
+            key = (
+                payout.get("holding_id") or payout.get("symbol"),
+                analytics.payout_ex_date(payout),
+                day[:10],
+                str(payout.get("amount")),
+            )
+        unique[key] = (day[:10], payout)
+    return sorted(unique.values(), key=lambda dated: dated[0])
 
 
 def _get_diversity_top_markets(diversity_data, n=5):
@@ -415,92 +494,9 @@ def _calculate_annualised_percent(
         return round(total_gain_percent, 2)
 
 
-def _get_contributions_summary(cash_transactions_data):
-    """Compute contribution summary from cash account transactions."""
-    transactions = []
-    if isinstance(cash_transactions_data, dict):
-        transactions = cash_transactions_data.get("cash_account_transactions", [])
-
-    total_contributions = 0.0
-    total_withdrawals = 0.0
-    contribution_count = 0
-    withdrawal_count = 0
-    latest = None
-
-    for tx in transactions:
-        if not isinstance(tx, dict):
-            continue
-
-        tx_type = tx.get("type_name")
-        if not tx_type:
-            tx_type_obj = tx.get("cash_account_transaction_type")
-            if isinstance(tx_type_obj, dict):
-                tx_type = tx_type_obj.get("name")
-        tx_type = str(tx_type or "").upper()
-
-        # A settled trade or a dividend credit is not an external
-        # contribution, so anything tied to one is excluded outright.
-        if any(tx.get(field) is not None for field in ("trade_id", "payout_id")):
-            continue
-        if tx_type:
-            if tx_type not in {"DEPOSIT", "WITHDRAWAL", "OPENING BALANCE"}:
-                continue
-        # Sharesight leaves the type null on some broker-synced rows.
-        # Skipping those silently dropped real deposits - one live
-        # portfolio was understating its contributions ten-fold - so an
-        # untyped row is classified by the sign of its amount instead.
-
-        amount = _finite_float(tx.get("amount"))
-        if amount is None:
-            continue
-
-        if amount > 0:
-            total_contributions += amount
-            contribution_count += 1
-        elif amount < 0:
-            total_withdrawals += abs(amount)
-            withdrawal_count += 1
-
-        dt = tx.get("date_time") or tx.get("date")
-        if dt:
-            dt_value = str(dt)
-            if latest is None or dt_value > latest.get("date_time", ""):
-                latest = {"date_time": dt_value, "amount": amount}
-
-    avg_contribution = (
-        round(total_contributions / contribution_count, 2) if contribution_count else None
-    )
-
-    return {
-        "total_contributions": round(total_contributions, 2),
-        "total_withdrawals": round(total_withdrawals, 2),
-        "net_contributions": round(total_contributions - total_withdrawals, 2),
-        "last_contribution_date": latest.get("date_time", "")[:10] if latest else None,
-        "last_contribution_amount": round(latest["amount"], 2) if latest else None,
-        "contribution_count": contribution_count,
-        "withdrawal_count": withdrawal_count,
-        "average_contribution_amount": avg_contribution,
-    }
-
-
 def _get_cash_accounts_summary(report_data):
     """Compute aggregate cash account stats from report payload."""
-    cash_accounts = report_data.get("cash_accounts", []) if isinstance(report_data, dict) else []
-    if not cash_accounts:
-        return {"cash_accounts_count": 0, "total_cash_value": 0.0}
-
-    total_value = 0.0
-    for account in cash_accounts:
-        if not isinstance(account, dict):
-            continue
-        value = _finite_float(account.get("value"))
-        if value is not None:
-            total_value += value
-
-    return {
-        "cash_accounts_count": len(cash_accounts),
-        "total_cash_value": round(total_value, 2),
-    }
+    return analytics.cash_summary(report_data)
 
 
 def _watchlist_metric(items, key):
@@ -557,18 +553,18 @@ async def async_setup_entry(
     # the first on a multi-portfolio account.
     local_currency = coordinator.portfolio_currency
 
-    # runtime-data (Bronze): the three fan-out tracking lists live on
-    # entry.runtime_data (created in __init__.async_setup_entry, cleared with
-    # the entry on unload).  The update_sensors closure below appends the
-    # display names of dynamically-discovered entities to them.
+    # Stale-device cleanup shares these discovery guards with the platform.
     market_sensors: list[str] = runtime_data.market_sensors
     cash_sensors: list[str] = runtime_data.cash_sensors
-    holding_sensors: list[str] = runtime_data.holding_sensors
 
     sensors = []
     seen_unique_ids: set[str] = set()
 
     descriptions = list(SENSOR_DESCRIPTIONS)
+    if entry.options.get(CONF_ENABLE_CUSTOM_INVESTMENT_MATURITY, False):
+        descriptions.extend(MATURITY_SENSOR_DESCRIPTIONS)
+    if entry.options.get(CONF_ENABLE_INDEX_COMPARISON, False):
+        descriptions.extend(INDEX_SENSOR_DESCRIPTIONS)
     if entry.options.get(
         CONF_ENABLE_EXTENDED_PERFORMANCE,
         DEFAULT_ENABLE_EXTENDED_PERFORMANCE,
@@ -657,39 +653,81 @@ async def async_setup_entry(
             market_sensors.append(display_name)
         __index_market += 1
 
-    # Deduplicate cash_accounts by name
-    seen_cash: set[str] = set()
-    __index_cash = 0
-    for cash in report.get("cash_accounts", []):
-        local_name = cash.get("name", "Unknown Cash Account")
-        if local_name in seen_cash:
-            _LOGGER.debug("Skipping duplicate cash account: %s", local_name)
-            __index_cash += 1
-            continue
-        seen_cash.add(local_name)
-        for cash_sensor in CASH_SENSOR_DESCRIPTIONS:
-            display_name = f"{local_name} cash balance"
-            uid = (
-                f"{resource_id}_{local_name}_{cash_sensor.sub_key}_{cash_sensor.key}_{APP_VERSION}"
-            )
-            if uid in seen_unique_ids:
-                _LOGGER.debug("Skipping duplicate cash sensor unique_id: %s", uid)
+    def discover_cash(rows):
+        """Identify accounts by ID and adopt unambiguous name-based registry entries."""
+        if not isinstance(rows, list):
+            return []
+        accounts = analytics.deduplicate_cash_accounts(rows)
+        counts = Counter(row.get("name") for row in accounts if isinstance(row, dict))
+        additions = []
+        for row in accounts:
+            identity = analytics.cash_identity(row)
+            if (
+                not identity
+                or f"{resource_id}_cash_{identity}" in runtime_data.device_sensor_claims
+            ):
                 continue
-            seen_unique_ids.add(uid)
-            new_sensor = SharesightSensor(
-                cash_sensor,
-                entry,
-                coordinator,
-                local_currency,
-                portfolio_id,
-                edge,
-                __index_cash,
-                local_name,
-                display_name,
-            )
-            sensors.append(new_sensor)
-            cash_sensors.append(display_name)
-        __index_cash += 1
+            name = row.get("name")
+            if name and counts[name] == 1 and identity != name:
+                _migrate_item_registry(hass, entry, resource_id, "cash", name, identity)
+            label = name or identity
+            if name and counts[name] > 1:
+                label = f"{name} ({identity})"
+            for description in CASH_SENSOR_DESCRIPTIONS:
+                suffix = "cash balance" if description.sub_key == "value" else description.name
+                display = f"{label} {suffix}"
+                additions.append(
+                    SharesightSensor(
+                        description,
+                        entry,
+                        coordinator,
+                        local_currency,
+                        portfolio_id,
+                        edge,
+                        local_name=identity,
+                        display_name=display,
+                        item_label=label,
+                    )
+                )
+                cash_sensors.append(display)
+        return additions
+
+    sensors.extend(discover_cash(report.get("cash_accounts")))
+
+    discovered_brokers: set[str] = set()
+
+    def discover_brokers():
+        """Create only brokers returned by the user's optional grouping report."""
+        rows = coordinator.data.get("broker_allocation")
+        if not entry.options.get(CONF_ENABLE_BROKER_ALLOCATION, False) or not isinstance(
+            rows, list
+        ):
+            return []
+        additions = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("id") in (None, "") or not row.get("name"):
+                continue
+            identity = str(row["id"])
+            if identity in discovered_brokers:
+                continue
+            for description in BROKER_SENSOR_DESCRIPTIONS:
+                additions.append(
+                    SharesightSensor(
+                        description,
+                        entry,
+                        coordinator,
+                        local_currency,
+                        portfolio_id,
+                        edge,
+                        local_name=identity,
+                        display_name=f"{row['name']} {description.name}",
+                        item_label=row["name"],
+                    )
+                )
+            discovered_brokers.add(identity)
+        return additions
+
+    sensors.extend(discover_brokers())
 
     # Create per-holding individual sensors.  This family is by far the
     # biggest contributor to the entity count (about 31 entities per
@@ -700,38 +738,47 @@ async def async_setup_entry(
     create_holding_entities = entry.options.get(
         CONF_ENABLE_HOLDING_ENTITIES, DEFAULT_ENABLE_HOLDING_ENTITIES
     )
-    seen_holding_symbols: set[str] = set()
-    holdings_data = coordinator.data.get("holdings", {})
-    holdings_list = holdings_data.get("holdings", []) if isinstance(holdings_data, dict) else []
-    for holding in holdings_list if create_holding_entities else []:
-        symbol = _get_holding_symbol(holding)
-        if not symbol or symbol in seen_holding_symbols:
-            continue
-        seen_holding_symbols.add(symbol)
-        instrument_currency = analytics.holding_currency(holding) or local_currency
-        logo = _holding_logo(holding)
-        for holding_sensor in ALL_HOLDING_DESCRIPTIONS:
-            display_name = f"{symbol} {holding_sensor.sub_key.replace('_', ' ')}"
-            uid = f"{resource_id}_holding_{symbol}_{holding_sensor.sub_key}_{holding_sensor.key}_{APP_VERSION}"
-            if uid in seen_unique_ids:
+
+    def discover_holdings(rows):
+        """Create one entity family per stable holding across initial and later polls."""
+        if not create_holding_entities:
+            return []
+        additions = []
+        aliases = analytics.holding_aliases(rows)
+        for holding in rows:
+            identity = analytics.holding_identity(holding)
+            symbol = _get_holding_symbol(holding)
+            if not symbol or not identity or identity in runtime_data.discovered_holdings:
                 continue
-            seen_unique_ids.add(uid)
-            new_sensor = SharesightSensor(
-                holding_sensor,
-                entry,
-                coordinator,
-                _holding_sensor_currency(holding_sensor, instrument_currency, local_currency),
-                portfolio_id,
-                edge,
-                0,
-                symbol,
-                display_name,
-                # Only the anchor value sensor carries the logo, so a
-                # holding device shows one picture rather than 31.
-                entity_picture=logo if holding_sensor.key == "value" else None,
-            )
-            sensors.append(new_sensor)
-            holding_sensors.append(display_name)
+            if aliases.get(symbol) == identity:
+                _migrate_holding_registry(hass, entry, resource_id, symbol, identity)
+            label = analytics.market_qualified_symbol(holding) or symbol
+            if aliases.get(label) is None:
+                label = f"{label} ({identity})"
+            currency = analytics.holding_currency(holding) or local_currency
+            for description in ALL_HOLDING_DESCRIPTIONS:
+                additions.append(
+                    SharesightSensor(
+                        description,
+                        entry,
+                        coordinator,
+                        _holding_sensor_currency(description, currency, local_currency),
+                        portfolio_id,
+                        edge,
+                        local_name=identity,
+                        display_name=f"{label} {description.sub_key.replace('_', ' ')}",
+                        holding_label=label,
+                        entity_picture=_holding_logo(holding)
+                        if description.sub_key == "value"
+                        else None,
+                    )
+                )
+            runtime_data.discovered_holdings.add(identity)
+        return additions
+
+    holdings_data = coordinator.data.get("holdings", {})
+    if isinstance(holdings_data, dict):
+        sensors.extend(discover_holdings(holdings_data.get("holdings") or []))
 
     # Portfolio sector/industry allocation + account + watchlist + analytics
     # devices.  These are fixed sensor sets (no per-item fan-out).  Analytics
@@ -749,29 +796,40 @@ async def async_setup_entry(
         )
     # Dynamic per-watchlist-instrument price + day-change sensors (W1) — one set
     # per watched instrument (capped), sharing the single watchlist device.
-    watchlist_instrument_sensors: list[str] = []
-    for wl_code, wl_currency in _watchlist_instruments_for_discovery(coordinator.data):
-        inst_currency = wl_currency or local_currency
-        for wl_sensor in WATCHLIST_INSTRUMENT_SENSOR_DESCRIPTIONS:
-            display_name = f"Watchlist {wl_code} {wl_sensor.name}"
-            uid = f"{resource_id}_watchlist_{wl_code}_{wl_sensor.key}_{APP_VERSION}"
-            if uid in seen_unique_ids:
+    discovered_watchlist = set()
+
+    def discover_watchlist():
+        additions = []
+        listings, aliases = _watchlist_index(coordinator)
+        for key, row in list(listings.items())[:WATCHLIST_INSTRUMENT_CAP]:
+            if key in discovered_watchlist:
                 continue
-            seen_unique_ids.add(uid)
-            sensors.append(
-                SharesightSensor(
-                    wl_sensor,
-                    entry,
-                    coordinator,
-                    inst_currency,
-                    portfolio_id,
-                    edge,
-                    0,
-                    wl_code,
-                    display_name,
+            symbol = analytics.holding_symbol(row)
+            label = analytics.market_qualified_symbol(row) or symbol
+            if aliases.get(label) is None:
+                label = f"{symbol} ({key})"
+            compatible = [
+                name for name in (symbol, _slug_symbol(symbol)) if aliases.get(name) == key
+            ]
+            for description in WATCHLIST_INSTRUMENT_SENSOR_DESCRIPTIONS:
+                additions.append(
+                    SharesightSensor(
+                        description,
+                        entry,
+                        coordinator,
+                        _watchlist_currency(row),
+                        portfolio_id,
+                        edge,
+                        local_name=key,
+                        display_name=f"Watchlist {label} {description.name}",
+                        watchlist_label=label,
+                        watchlist_legacy_keys=compatible,
+                    )
                 )
-            )
-            watchlist_instrument_sensors.append(display_name)
+            discovered_watchlist.add(key)
+        return additions
+
+    sensors.extend(discover_watchlist())
 
     # Dynamic per-label value + percent sensors (W7) in the "labels" device
     # group.  Gated on the coordinator emitting label_allocation (present only
@@ -808,17 +866,10 @@ async def async_setup_entry(
 
     async_add_entities(sensors)
 
-    # Membership set mirroring the three display-name lists.  The discovery
-    # callback below runs after every coordinator refresh and tests one name
-    # per (item x description) pair - roughly 500 tests a poll on a 15-holding
-    # portfolio - and a list scan made that quadratic in the number of
-    # entities.  The lists themselves stay, because __init__'s stale-device
-    # pruning rewrites them in place.
+    # Named markets and cash accounts can appear after platform setup.
     created_names: set[str] = runtime_data.created_unique_ids
     created_names.update(market_sensors)
     created_names.update(cash_sensors)
-    created_names.update(holding_sensors)
-    created_names.update(watchlist_instrument_sensors)
     created_names.update(label_sensors)
 
     @callback
@@ -863,34 +914,11 @@ async def async_setup_entry(
                     created_names.add(update_display_name)
             __update_index_market += 1
 
-        # Deduplicate by name when checking for new cash accounts
-        seen_update_cash: set[str] = set()
-        __update_index_cash = 0
-        for update_cash in update_report.get("cash_accounts", []):
-            __local_name = update_cash.get("name", "Unknown Cash Account")
-            if __local_name in seen_update_cash:
-                __update_index_cash += 1
-                continue
-            seen_update_cash.add(__local_name)
-            for update_cash_sensor in CASH_SENSOR_DESCRIPTIONS:
-                update_display_name = f"{__local_name} cash balance"
-                if update_display_name not in created_names:
-                    local_cash_currency = local_currency
-                    update_new_sensor = SharesightSensor(
-                        update_cash_sensor,
-                        entry,
-                        update_coordinator,
-                        local_cash_currency,
-                        portfolio_id,
-                        edge,
-                        __update_index_cash,
-                        __local_name,
-                        update_display_name,
-                    )
-                    cash_sensors.append(update_display_name)
-                    created_names.add(update_display_name)
-                    async_add_entities([update_new_sensor])
-            __update_index_cash += 1
+        if additions := discover_cash(update_report.get("cash_accounts")):
+            created_names.update(entity._name for entity in additions)
+            async_add_entities(additions)
+        if additions := discover_brokers():
+            async_add_entities(additions)
 
         # Benchmark sensors appear once the user configures a benchmark
         if _has_benchmark_data(update_coordinator.data) and not benchmark_added:
@@ -921,73 +949,14 @@ async def async_setup_entry(
                 totals_added.append(str(totals_sensor.name))
             async_add_entities(new_totals_sensors)
 
-        # Check for new holdings
-        update_holdings_data = update_coordinator.data.get("holdings", {})
-        update_holdings_list = (
-            update_holdings_data.get("holdings", [])
-            if isinstance(update_holdings_data, dict)
-            else []
-        )
-        for update_holding in update_holdings_list if create_holding_entities else []:
-            __holding_symbol = _get_holding_symbol(update_holding)
-            if not __holding_symbol:
-                continue
-            __instrument_currency = analytics.holding_currency(update_holding) or local_currency
-            __logo = _holding_logo(update_holding)
-            for update_holding_sensor in ALL_HOLDING_DESCRIPTIONS:
-                update_holding_display_name = (
-                    f"{__holding_symbol} {update_holding_sensor.sub_key.replace('_', ' ')}"
-                )
-                if update_holding_display_name not in created_names:
-                    update_new_holding_sensor = SharesightSensor(
-                        update_holding_sensor,
-                        entry,
-                        update_coordinator,
-                        _holding_sensor_currency(
-                            update_holding_sensor,
-                            __instrument_currency,
-                            local_currency,
-                        ),
-                        portfolio_id,
-                        edge,
-                        0,
-                        __holding_symbol,
-                        update_holding_display_name,
-                        entity_picture=(__logo if update_holding_sensor.key == "value" else None),
-                    )
-                    async_add_entities([update_new_holding_sensor])
-                    holding_sensors.append(update_holding_display_name)
-                    created_names.add(update_holding_display_name)
-
-        # New watchlist instruments (per-instrument price + day-change sensors, W1).
-        # Dedupe on the computed unique_id (as setup does) — distinct codes can
-        # slugify to the same token (e.g. "BRK.B" vs "BRK-B"), so a display-name
-        # guard would let a colliding unique_id through and HA would reject it.
-        for __wl_code, __wl_currency in _watchlist_instruments_for_discovery(
-            update_coordinator.data
+        holdings = update_coordinator.data.get("holdings")
+        if isinstance(holdings, dict) and (
+            additions := discover_holdings(holdings.get("holdings") or [])
         ):
-            __inst_currency = __wl_currency or local_currency
-            for wl_sensor in WATCHLIST_INSTRUMENT_SENSOR_DESCRIPTIONS:
-                __wl_display = f"Watchlist {__wl_code} {wl_sensor.name}"
-                __wl_uid = f"{resource_id}_watchlist_{__wl_code}_{wl_sensor.key}_{APP_VERSION}"
-                if __wl_uid not in seen_unique_ids:
-                    seen_unique_ids.add(__wl_uid)
-                    async_add_entities(
-                        [
-                            SharesightSensor(
-                                wl_sensor,
-                                entry,
-                                update_coordinator,
-                                __inst_currency,
-                                portfolio_id,
-                                edge,
-                                0,
-                                __wl_code,
-                                __wl_display,
-                            )
-                        ]
-                    )
-                    watchlist_instrument_sensors.append(__wl_display)
+            async_add_entities(additions)
+
+        if new_listings := discover_watchlist():
+            async_add_entities(new_listings)
 
         # New labels (per-label value + percent sensors, W7).  Gated on the
         # coordinator emitting label_allocation, so a portfolio that only later
@@ -1049,6 +1018,13 @@ _ALLOCATION_PREFIXES = {
 }
 
 _BACKING_KEYS = {
+    "user_setting": "user_setting",
+    "index_comparison": "index_comparison",
+    "investment_maturities": "investment_maturities",
+    "broker_allocation": "broker_allocation",
+    "contributions": "cash_account_transactions",
+    "cash_account_transactions": "cash_account_transactions",
+    "trades": "trades",
     "daily": "one-day",
     "weekly": "one-week",
     "financial_year": "financial-year",
@@ -1135,6 +1111,10 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         local_name="",
         display_name="",
         entity_picture=None,
+        holding_label=None,
+        watchlist_label=None,
+        watchlist_legacy_keys=None,
+        item_label=None,
     ):
         super().__init__(coordinator, portfolio_id, edge)
         # Sharesight ships a logo for every instrument; using it as the
@@ -1168,9 +1148,11 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         # own device already names the item.
         self._attr_translation_key = sensor.translation_key
         if self._sub_key == "watchlist_instrument":
-            self._attr_translation_placeholders = {"code": local_name}
+            self._attr_translation_placeholders = {"code": watchlist_label or local_name}
         elif self._sub_key == "label_allocation":
             self._attr_translation_placeholders = {"label": local_name}
+        elif self._sub_key == "broker_allocation":
+            self._attr_translation_placeholders = {"broker": item_label or local_name}
         elif self._device_group == "extended":
             self._attr_translation_placeholders = {
                 "period": {
@@ -1182,9 +1164,7 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 }.get(self._sub_key, str(self._sub_key))
             }
 
-        # All entity descriptions are enabled and visible by default. Existing
-        # user choices in Home Assistant's entity registry are still respected.
-        self._attr_entity_registry_enabled_default = True
+        self._attr_entity_registry_enabled_default = sensor.entity_registry_enabled_default
 
         if sensor.native_unit_of_measurement == CURRENCY_DOLLAR:
             self._native_unit_of_measurement = currency
@@ -1324,12 +1304,12 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
             device_model = f"{base_model} - Market: {local_name}"
         elif self._device_group == "cash" and local_name:
             device_id = f"{self._resource_id}_cash_{local_name}"
-            device_name = f"Sharesight{edge_name}Cash: {local_name}"
-            device_model = f"{base_model} - Cash: {local_name}"
+            device_name = f"Sharesight{edge_name}Cash: {item_label or local_name}"
+            device_model = f"{base_model} - Cash: {item_label or local_name}"
         elif self._device_group == "holding" and local_name:
             device_id = f"{self._resource_id}_holding_{local_name}"
-            device_name = f"Sharesight{edge_name}Holding: {local_name}"
-            device_model = f"{base_model} - Holding: {local_name}"
+            device_name = f"Sharesight{edge_name}Holding: {holding_label or local_name}"
+            device_model = f"{base_model} - Holding: {holding_label or local_name}"
         else:
             cfg = device_group_config.get(self._device_group, device_group_config["portfolio"])
             device_id = cfg["identifier"]
@@ -1356,10 +1336,26 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 f"{prefix}_holding_{local_name}_{self._sub_key}_{self._key}_{APP_VERSION}"
             ]
         elif self._sub_key == "watchlist_instrument":
-            candidates = [
-                f"{prefix}_watchlist_{local_name}_{self._key}_{APP_VERSION}",
-                f"{prefix}_watchlist_{_slug_symbol(local_name)}_{self._key}_{APP_VERSION}",
-            ]
+            canonical = f"{prefix}_watchlist_{local_name}_{self._key}_{APP_VERSION}"
+            candidates = [canonical]
+            if watchlist_legacy_keys is None:
+                candidates.append(
+                    f"{prefix}_watchlist_{_slug_symbol(local_name)}_{self._key}_{APP_VERSION}"
+                )
+            else:
+                registry = er.async_get(coordinator.hass)
+                if registry.async_get_entity_id("sensor", DOMAIN, canonical) is None:
+                    for legacy in watchlist_legacy_keys:
+                        old = f"{prefix}_watchlist_{legacy}_{self._key}_{APP_VERSION}"
+                        entity_id = registry.async_get_entity_id("sensor", DOMAIN, old)
+                        if (
+                            entity_id
+                            and registry.async_get(entity_id).config_entry_id == entry.entry_id
+                        ):
+                            registry.async_update_entity(entity_id, new_unique_id=canonical)
+                            break
+        elif self._sub_key == "broker_allocation":
+            candidates = [f"{prefix}_broker_{local_name}_{self._key}_{APP_VERSION}"]
         elif self._sub_key == "label_allocation":
             candidates = [
                 f"{prefix}_label_{local_name}_{self._key}_{APP_VERSION}",
@@ -1392,6 +1388,10 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 f"{prefix}_{self._key}_{APP_VERSION}",
             ]
         self._unique_id = self._registered_unique_id(candidates)
+        if self._device_group in {"market", "cash", "holding"}:
+            claims = getattr(getattr(entry, "runtime_data", None), "device_sensor_claims", None)
+            if claims is not None:
+                claims.setdefault(device_id, {})[self._unique_id] = self._name
 
     def _registered_unique_id(self, candidates: list[str]) -> str:
         """Use an existing historical candidate owned by this entry, if any."""
@@ -1419,7 +1419,7 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         return canonical
 
     def _report_sub_entry(self) -> dict | None:
-        """This market / cash sensor's row in the report, matched by name.
+        """This market or cash sensor's row, matched by stable identity.
 
         A row's position in the array is not stable: exiting a market or
         closing a cash account shortens it, and a sensor created beforehand
@@ -1431,6 +1431,10 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         """
         report = self._coordinator.data.get("report") or {}
         rows = report.get(self._key) or []
+        if self._key == "cash_accounts":
+            return next(
+                (row for row in rows if analytics.cash_identity(row) == self._local_name), None
+            )
         name_field = "group_name" if self._key == "sub_totals" else "name"
         named = [row for row in rows if isinstance(row, dict) and row.get(name_field)]
         if named:
@@ -1457,19 +1461,22 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         if not self._local_name:
             return None
         data = self._coordinator.data
+        if self._sub_key == "broker_allocation":
+            return self._broker_row() is not None
         if self._device_group == "holding":
             holdings_data = data.get("holdings")
             if not isinstance(holdings_data, dict) or not isinstance(
                 holdings_data.get("holdings"), list
             ):
                 return None
-            holdings = holdings_data["holdings"]
-            return _find_holding_by_symbol(holdings, self._local_name) is not None
+            return self._local_name in _holding_index(self._coordinator)
         if self._device_group in ("market", "cash"):
             report = data.get("report")
             if not isinstance(report, dict) or not isinstance(report.get(self._key), list):
                 return None
             rows = report[self._key]
+            if self._device_group == "cash":
+                return self._report_sub_entry() is not None
             name_field = "group_name" if self._key == "sub_totals" else "name"
             names = {
                 row.get(name_field) for row in rows if isinstance(row, dict) and row.get(name_field)
@@ -1483,8 +1490,8 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
             watchlist = data.get("watchlist")
             if not isinstance(watchlist, dict) or not isinstance(watchlist.get("watchlist"), list):
                 return None
-            codes = [code for code, _ in _watchlist_instruments_for_discovery(data)]
-            return self._local_name in codes
+            listings, _ = _watchlist_index(self._coordinator)
+            return self._local_name in listings
         if self._sub_key == "label_allocation":
             # The coordinator emits this list on every poll its analytics run,
             # so an empty list is meaningful here: the label is gone.
@@ -1497,6 +1504,20 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
             )
         return None
 
+    def _broker_row(self):
+        """Find a broker by exact ID even when the report order changes."""
+        rows = self._coordinator.data.get("broker_allocation")
+        if not isinstance(rows, list):
+            return None
+        return next(
+            (
+                row
+                for row in rows
+                if isinstance(row, dict) and str(row.get("id")) == self._local_name
+            ),
+            None,
+        )
+
     def _optional_source_present(self) -> bool | None:
         """Whether this entity's optional source returned a usable block.
 
@@ -1506,7 +1527,52 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         valid Available/Unknown state rather than an endpoint failure.
         """
         source_key: str | None = None
-        if self._sub_key in ("capital_gains", "unrealised_cgt"):
+        if self._sub_key == "trades":
+            return _trades_for_metrics(self._coordinator) is not None
+        if getattr(self._coordinator, "startup_pending", False):
+            if self._sub_key == "portfolio_analytics":
+                if self._key in {
+                    "pe_coverage_percent",
+                    "weighted_pe",
+                    "price_timestamp_coverage_percent",
+                    "stale_price_count",
+                }:
+                    return "user_instruments" in self._coordinator.data
+                if self._key in {"yield_coverage_percent", "weighted_yield"}:
+                    return "payouts" in self._coordinator.data
+            if self._sub_key == "income_report" and "income_report" not in self._coordinator.data:
+                return False
+        if self._sub_key == "investment_maturities":
+            return isinstance(self._coordinator.data.get(self._sub_key), list)
+        if self._sub_key == "index_comparison":
+            return isinstance(self._coordinator.data.get(self._sub_key), dict)
+        if self._sub_key == "income_report":
+            income = self._coordinator.data.get("income_report") or {}
+            if self._key == "dividends_received_cash":
+                source_key = "cash_account_transactions"
+            elif self._key in {
+                "next_dividend_amount",
+                "next_dividend_symbol",
+                "next_dividend_date",
+                "announced_income",
+                "days_to_next",
+                "upcoming_dividends_count",
+            }:
+                return income.get(
+                    "upcoming_payouts_complete", income.get("upcoming_payouts_available")
+                )
+            elif self._key in {
+                "forward_annual_income",
+                "forward_yield_percent",
+                "income_30d",
+                "income_90d",
+            }:
+                return income.get("payouts_available") and income.get(
+                    "upcoming_payouts_complete", income.get("upcoming_payouts_available")
+                )
+            else:
+                return income.get("payouts_available")
+        elif self._sub_key in ("capital_gains", "unrealised_cgt"):
             source_key = self._sub_key
         elif self._sub_key == "cgt_analytics":
             source_key = _CGT_ANALYTICS_SOURCE_KEYS.get(self._key)
@@ -1570,6 +1636,37 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
     def _raw_native_value(self):
         """The value straight off the coordinator payload."""
         try:
+            data = self._coordinator.data
+            if getattr(self._coordinator, "startup_pending", False) and not self.available:
+                return None
+            if self._sub_key == "index_comparison":
+                return (data.get("index_comparison") or {}).get(self._key)
+            if self._sub_key == "broker_allocation":
+                row = self._broker_row()
+                return row.get(self._key.removeprefix("broker_")) if row else None
+            if self._sub_key == "investment_maturities":
+                rows = data.get("investment_maturities")
+                if not isinstance(rows, list):
+                    return None
+                today = self._coordinator.current_date
+                days = [date.fromisoformat(row["maturity_date"]) for row in rows]
+                if self._key == "next_investment_maturity":
+                    return min((day for day in days if day >= today), default=None)
+                horizon = 30 if self._key == "upcoming_maturities_30d" else 90
+                return sum(0 <= (day - today).days <= horizon for day in days)
+            if self._key == "start_value":
+                opening = analytics.opening_valuation(
+                    data.get(self._sub_key) or {},
+                    data.get("value_series"),
+                    self._coordinator.current_date,
+                    self._coordinator.portfolio_currency,
+                )
+                if opening is not None:
+                    return opening
+                values = data.get("opening_values")
+                return (
+                    _finite_float(values.get(self._sub_key)) if isinstance(values, dict) else None
+                )
             if self._extension_key == "Extension":
                 # Used for one-day, one-week, one-month, ytd and current financial year
                 data = self._coordinator.data.get(self._sub_key, {})
@@ -1582,15 +1679,6 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                         data.get("end_date"),
                         bool(data.get("percentages_annualised", False)),
                     )
-                if self._key == "start_value":
-                    value = data.get("value")
-                    total_gain = data.get("total_gain")
-                    if value is not None and total_gain is not None:
-                        try:
-                            return round(float(value) - float(total_gain), 2)
-                        except ValueError, TypeError:
-                            pass
-                    return None
                 if self._key == "end_value":
                     value = data.get("value")
                     if value is not None:
@@ -1656,12 +1744,6 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                             return round(float(capital_gain_percent), 2)
                         return None
 
-                    elif self._key == "start_value":
-                        value = report_data.get("value")
-                        total_gain = report_data.get("total_gain")
-                        if value is not None and total_gain is not None:
-                            return round(float(value) - float(total_gain), 2)
-                        return None
                     elif self._key == "annualised_return_percent":
                         return _calculate_annualised_percent(
                             report_data.get("total_gain_percent"),
@@ -1724,15 +1806,16 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 _LOGGER.debug("Field '%s' not available in report data", self._key)
                 return None
             elif self._key == "holdings_list":
-                # Per-holding individual sensor - look up by symbol
-                holdings_list = self._coordinator.data.get("holdings", {}).get("holdings", [])
-                holding = _find_holding_by_symbol(holdings_list, self._local_name)
+                # Per-holding fields from the shared current-report index.
+                holding = _holding_index(self._coordinator).get(self._local_name)
                 if holding is None:
                     return None
+                if self._sub_key == "number_of_unconfirmed_transactions":
+                    return _unconfirmed_count(holding)
                 if self._sub_key == "cost_base":
-                    val = _get_holding_value(holding)
-                    cg = _get_holding_gain(holding)
-                    if val:
+                    val = _get_holding_value(holding, default=None)
+                    cg = _finite_float(holding.get("capital_gain"))
+                    if val is not None and cg is not None:
                         return round(val - cg, 2)
                     return None
                 if self._sub_key == "annualised_return_percent":
@@ -1760,9 +1843,13 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                         or None
                     )
                 return holding.get(self._sub_key)
-            elif self._key == "user_id":
-                # Used to get the userID
-                return self._coordinator.data[self._sub_key][0][self._key]
+            elif self._sub_key == "portfolios":
+                for portfolio in data.get("portfolios") or []:
+                    if isinstance(portfolio, dict) and str(portfolio.get("id")) == str(
+                        self._portfolio_id
+                    ):
+                        return portfolio.get(self._key)
+                return None
             elif self._sub_key == "user_setting":
                 user_setting = self._coordinator.data.get("user_setting", {})
                 if not isinstance(user_setting, dict):
@@ -1826,20 +1913,46 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
 
             elif self._sub_key == "holdings":
                 holdings_data = self._coordinator.data.get("holdings", {})
+                rows = holdings_data.get("holdings")
+                if self._key in {
+                    "total_holdings_value",
+                    "average_holding_value",
+                    "median_holding_value",
+                    "top_3_holdings_percent",
+                    "top_5_holdings_percent",
+                } and (
+                    not isinstance(rows, list)
+                    or any(_get_holding_value(row, None) is None for row in rows)
+                ):
+                    return None
+                if self._key in {
+                    "positive_holdings_count",
+                    "negative_holdings_count",
+                    "positive_holdings_percent",
+                    "negative_holdings_percent",
+                    "total_holdings_gain",
+                } and (
+                    not isinstance(rows, list)
+                    or any(_get_holding_gain(row) is None for row in rows)
+                ):
+                    return None
                 if self._key == "holding_count":
-                    return len(holdings_data.get("holdings", []))
+                    rows = holdings_data.get("holdings")
+                    return len(rows) if isinstance(rows, list) else None
+                elif self._key == "limited_holdings_count":
+                    rows = holdings_data.get("holdings")
+                    if not isinstance(rows, list):
+                        return None
+                    flags = [str(row.get("limited")).lower() for row in rows]
+                    if any(flag not in {"true", "false"} for flag in flags):
+                        return None
+                    return flags.count("true")
                 elif self._key == "unconfirmed_transactions":
-                    # Sum unconfirmed transactions across all report holdings
-                    report_holdings = self._coordinator.data.get("report", {}).get("holdings", [])
-                    total = 0
-                    for h in report_holdings:
-                        val = h.get("number_of_unconfirmed_transactions", 0)
-                        if val:
-                            try:
-                                total += int(val)
-                            except ValueError, TypeError:
-                                pass
-                    return total
+                    rows = self._coordinator.data.get("report", {}).get("holdings")
+                    if not isinstance(rows, list):
+                        return None
+                    counts = [_unconfirmed_count(row) for row in rows]
+                    return sum(counts) if None not in counts else None
                 elif self._key == "largest_holding_symbol":
                     largest = _get_largest_holding(holdings_data)
                     return largest.get("symbol") if largest else None
@@ -1975,31 +2088,27 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                         except ValueError, TypeError, ZeroDivisionError:
                             pass
                     return None
-                elif self._key == "largest_dividend_symbol":
+                elif self._key in ("largest_dividend_symbol", "largest_dividend_amount"):
                     payouts = income_data.get("payouts", [])
-                    if payouts:
-                        try:
-                            largest = max(payouts, key=lambda p: float(p.get("amount", 0) or 0))
-                            return (
-                                largest.get("symbol")
-                                or largest.get("instrument_code")
-                                or (largest.get("holding", {}) or {})
-                                .get("instrument", {})
-                                .get("code", "")
-                                or largest.get("company_name", "")
-                            )
-                        except ValueError, TypeError:
-                            pass
-                    return None
-                elif self._key == "largest_dividend_amount":
-                    payouts = income_data.get("payouts", [])
-                    if payouts:
-                        try:
-                            largest = max(payouts, key=lambda p: float(p.get("amount", 0) or 0))
-                            return round(float(largest.get("amount", 0) or 0), 2)
-                        except ValueError, TypeError:
-                            pass
-                    return None
+                    ranked = []
+                    for payout in payouts:
+                        amount = analytics.monetary_amount_details(
+                            payout, payout.get("amount"), self._coordinator.portfolio_currency
+                        )["amount"]
+                        if amount is None:
+                            return None
+                        ranked.append((amount, payout))
+                    if not ranked:
+                        return None
+                    amount, largest = max(ranked, key=lambda item: item[0])
+                    if self._key == "largest_dividend_amount":
+                        return round(amount, 2)
+                    return (
+                        largest.get("symbol")
+                        or largest.get("instrument_code")
+                        or ((largest.get("holding") or {}).get("instrument") or {}).get("code")
+                        or largest.get("company_name")
+                    )
                 # Payout tax detail aggregate sensors
                 elif self._key in (
                     "total_gross_income",
@@ -2069,12 +2178,14 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                             if raw is None:
                                 continue
                             val = (
-                                analytics.to_portfolio_currency(p, raw)
+                                analytics.monetary_amount_details(
+                                    p, raw, self._coordinator.portfolio_currency
+                                )["amount"]
                                 if convert
                                 else analytics._f(raw)
                             )
                             if val is None:
-                                continue
+                                return None
                             total += val
                             has_any = True
                             if stop_at_first:
@@ -2094,83 +2205,37 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     "dividends_ytd",
                     "dividends_ttm",
                     "dividends_prev_year",
+                    "dividend_yield_ttm_percent",
                 ):
-                    payouts = income_data.get("payouts", [])
-                    if not payouts:
-                        return 0
+                    if income_data.get("payouts_available") is False:
+                        return None
                     today = self._coordinator.current_date
-                    cutoff_low = None
-                    cutoff_high = None
-                    if self._key == "dividends_30d":
-                        cutoff_low = (today - timedelta(days=30)).isoformat()
-                    elif self._key == "dividends_ytd":
-                        cutoff_low = f"{today.year}-01-01"
-                    elif self._key == "dividends_ttm":
-                        cutoff_low = (today - timedelta(days=365)).isoformat()
-                    else:  # dividends_prev_year
-                        cutoff_low = f"{today.year - 1}-01-01"
-                        cutoff_high = f"{today.year}-01-01"
+                    cutoff, end = {
+                        "dividends_30d": (today - timedelta(days=30), today),
+                        "dividends_ytd": (today.replace(month=1, day=1), today),
+                        "dividends_prev_year": (
+                            today.replace(year=today.year - 1, month=1, day=1),
+                            today.replace(year=today.year - 1, month=12, day=31),
+                        ),
+                    }.get(self._key, (today - timedelta(days=365), today))
                     total = 0.0
-                    for p in payouts:
-                        if not isinstance(p, dict):
+                    for payout in income_data.get("payouts") or []:
+                        day = analytics.payout_pay_date(payout)
+                        if not day:
+                            return None
+                        if not cutoff.isoformat() <= day[:10] <= end.isoformat():
                             continue
-                        date = p.get("paid_on") or p.get("date") or p.get("ex_date")
-                        if not date:
-                            continue
-                        d = str(date)[:10]
-                        if cutoff_low and d < cutoff_low:
-                            continue
-                        if cutoff_high and d >= cutoff_high:
-                            continue
-                        try:
-                            total += float(p.get("amount", 0) or 0)
-                        except ValueError, TypeError:
-                            continue
+                        amount = analytics.monetary_amount_details(
+                            payout, payout.get("amount"), self._coordinator.portfolio_currency
+                        )["amount"]
+                        if amount is None:
+                            return None
+                        total += amount
+                    if self._key == "dividend_yield_ttm_percent":
+                        return _weight_percent(total, report_data.get("value"))
                     return round(total, 2)
-                elif self._key == "dividend_yield_ttm_percent":
-                    payouts = income_data.get("payouts", [])
-                    portfolio_value = report_data.get("value")
-                    if not payouts or portfolio_value in (None, 0, 0.0):
-                        return None
-                    cutoff = (self._coordinator.current_date - timedelta(days=365)).isoformat()
-                    total = 0.0
-                    for p in payouts:
-                        if not isinstance(p, dict):
-                            continue
-                        date = p.get("paid_on") or p.get("date") or p.get("ex_date")
-                        if not date or str(date)[:10] < cutoff:
-                            continue
-                        try:
-                            total += float(p.get("amount", 0) or 0)
-                        except ValueError, TypeError:
-                            continue
-                    try:
-                        return round(total / float(portfolio_value) * 100, 2)
-                    except ValueError, TypeError, ZeroDivisionError:
-                        return None
                 elif self._key == "upcoming_dividends_count":
-                    # Historic payouts (inception→today) plus the dedicated
-                    # forward window (today→+1y) the coordinator fetches.
-                    payouts = (income_data.get("payouts", []) or []) + (
-                        income_data.get("upcoming_payouts", []) or []
-                    )
-                    if not payouts:
-                        return 0
-                    today_iso = self._coordinator.current_date.isoformat()
-                    seen: set[tuple] = set()
-                    count = 0
-                    for p in payouts:
-                        if not isinstance(p, dict):
-                            continue
-                        ex = p.get("goes_ex_on") or p.get("ex_date") or p.get("paid_on")
-                        if not ex or str(ex)[:10] < today_iso:
-                            continue
-                        dedupe_key = (p.get("id"), str(ex)[:10], p.get("amount"))
-                        if dedupe_key in seen:
-                            continue
-                        seen.add(dedupe_key)
-                        count += 1
-                    return count
+                    return len(_upcoming_payments(income_data, self._coordinator.current_date))
                 elif self._key == "dividends_received_cash":
                     cash_tx_data = self._coordinator.data.get("cash_account_transactions", {})
                     transactions = []
@@ -2200,40 +2265,31 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                             and tx.get("payout_id") is None
                         ):
                             continue
-                        try:
-                            total += float(tx.get("amount") or 0)
-                        except ValueError, TypeError:
-                            continue
+                        amount = analytics.monetary_amount_details(
+                            tx, tx.get("amount"), self._coordinator.portfolio_currency
+                        )["amount"]
+                        if amount is None:
+                            return None
+                        total += amount
                     return round(total, 2)
                 elif self._key in (
                     "next_dividend_date",
                     "next_dividend_amount",
                     "next_dividend_symbol",
                 ):
-                    payouts = (income_data.get("payouts", []) or []) + (
-                        income_data.get("upcoming_payouts", []) or []
-                    )
-                    if not payouts:
-                        return None
-                    today_iso = self._coordinator.current_date.isoformat()
-                    upcoming = []
-                    for p in payouts:
-                        if not isinstance(p, dict):
-                            continue
-                        ex = p.get("goes_ex_on") or p.get("ex_date") or p.get("paid_on")
-                        if ex and str(ex)[:10] >= today_iso:
-                            upcoming.append((str(ex)[:10], p))
+                    upcoming = _upcoming_payments(income_data, self._coordinator.current_date)
                     if not upcoming:
                         return None
-                    upcoming.sort(key=lambda x: x[0])
                     next_date, next_payout = upcoming[0]
                     if self._key == "next_dividend_date":
                         return next_date
                     if self._key == "next_dividend_amount":
-                        try:
-                            return round(float(next_payout.get("amount", 0) or 0), 2)
-                        except ValueError, TypeError:
-                            return None
+                        amount = analytics.monetary_amount_details(
+                            next_payout,
+                            next_payout.get("amount"),
+                            self._coordinator.portfolio_currency,
+                        )["amount"]
+                        return round(amount, 2) if amount is not None else None
                     return (
                         next_payout.get("symbol")
                         or next_payout.get("instrument_code")
@@ -2288,8 +2344,9 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                         return None
             # Trades sensors
             elif self._sub_key == "trades":
-                trades_data = self._coordinator.data.get("trades", {})
-                trades_list = trades_data.get("trades", [])
+                trades_list = _trades_for_metrics(self._coordinator)
+                if trades_list is None:
+                    return None
 
                 def _trade_value(t):
                     """A trade's monetary magnitude in the portfolio currency.
@@ -2302,21 +2359,10 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     applied explicitly by the one aggregate that needs it,
                     net trade flow.
                     """
-                    for f in ("value", "cost_base", "amount"):
-                        v = t.get(f)
-                        if v is not None:
-                            try:
-                                return abs(float(v))
-                            except ValueError, TypeError:
-                                pass
-                    price = t.get("price", 0)
-                    quantity = t.get("quantity", 0)
-                    if price and quantity:
-                        try:
-                            return abs(float(price) * float(quantity))
-                        except ValueError, TypeError:
-                            pass
-                    return 0.0
+                    # Only the documented trade value is in portfolio currency.
+                    # Price times quantity can be denominated in a different currency.
+                    value = _finite_float(t.get("value"))
+                    return abs(value) if value is not None else None
 
                 def _trade_type(t):
                     return (
@@ -2367,36 +2413,27 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                         if trade_date and str(trade_date)[:10] >= cutoff:
                             count += 1
                     return count
-                elif self._key == "total_buy_value":
-                    if not trades_list:
-                        return 0
+                elif self._key in ("total_buy_value", "total_sell_value", "net_trade_flow"):
                     total = 0.0
-                    for t in trades_list:
-                        if _trade_type(t) in ("BUY", "OPENING BALANCE"):
-                            total += _trade_value(t)
+                    for trade in trades_list:
+                        kind = _trade_type(trade)
+                        if kind in ("BUY", "OPENING BALANCE", "OPENING_BALANCE"):
+                            if self._key == "total_sell_value":
+                                continue
+                        elif kind == "SELL":
+                            if self._key == "total_buy_value":
+                                continue
+                        else:
+                            continue
+                        amount = _trade_value(trade)
+                        if amount is None:
+                            return None
+                        total += (
+                            -amount if kind == "SELL" and self._key == "net_trade_flow" else amount
+                        )
                     return round(total, 2)
-                elif self._key == "total_sell_value":
-                    if not trades_list:
-                        return 0
-                    total = 0.0
-                    for t in trades_list:
-                        if _trade_type(t) == "SELL":
-                            total += _trade_value(t)
-                    return round(total, 2)
-                elif self._key == "net_trade_flow":
-                    if not trades_list:
-                        return 0
-                    buy_total = sum(
-                        _trade_value(t)
-                        for t in trades_list
-                        if _trade_type(t) in ("BUY", "OPENING BALANCE")
-                    )
-                    sell_total = sum(
-                        _trade_value(t) for t in trades_list if _trade_type(t) == "SELL"
-                    )
-                    return round(buy_total - sell_total, 2)
                 elif self._key in ("largest_trade_value", "largest_trade_symbol"):
-                    if not trades_list:
+                    if not trades_list or any(_trade_value(t) is None for t in trades_list):
                         return None
                     try:
                         largest = max(trades_list, key=_trade_value)
@@ -2452,33 +2489,42 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                         relevant = trades_list
                     if not relevant:
                         return None
-                    total = sum(_trade_value(t) for t in relevant)
-                    return round(total / len(relevant), 2)
+                    values = [_trade_value(t) for t in relevant]
+                    return round(sum(values) / len(relevant), 2) if None not in values else None
                 elif self._key == "total_brokerage":
                     if not trades_list:
                         return 0
                     total = 0.0
-                    has_any = False
-                    for t in trades_list:
-                        for f in ("brokerage", "fee", "commission", "fees"):
-                            # Brokerage is charged in the trade's own
-                            # currency (brokerage_currency_code), so it has
-                            # to be converted before joining a
-                            # portfolio-currency total - a raw sum mixed
-                            # AUD/USD/GBP/CAD/DKK figures together.
-                            v = analytics.brokerage_to_portfolio_currency(
-                                t,
-                                t.get(f),
-                                self._coordinator.portfolio_currency,
-                            )
-                            if v is not None:
-                                try:
-                                    total += float(v)
-                                    has_any = True
-                                    break
-                                except ValueError, TypeError:
-                                    pass
-                    return round(total, 2) if has_any else None
+                    seen = False
+                    holdings = _holding_index(self._coordinator)
+                    historical = analytics.historical_holding_currencies(
+                        data.get("all_time"), self._portfolio_id
+                    )
+                    for trade in trades_list:
+                        fee = analytics.trade_brokerage(trade)
+                        if fee is None:
+                            continue
+                        holding_id = trade.get("holding_id")
+                        identity = (
+                            f"holding:{holding_id}"
+                            if holding_id is not None
+                            else analytics.market_qualified_symbol(trade)
+                            or analytics.holding_symbol(trade)
+                        )
+                        currency = analytics.holding_currency(holdings.get(identity))
+                        if currency is None and holding_id is not None:
+                            currency = historical.get(str(holding_id))
+                        converted = analytics.brokerage_to_portfolio_currency(
+                            trade,
+                            fee,
+                            self._coordinator.portfolio_currency,
+                            currency,
+                        )
+                        if converted is None:
+                            return None
+                        seen = True
+                        total += converted
+                    return round(total, 2) if seen else None
                 elif self._key == "most_traded_symbol":
                     if not trades_list:
                         return None
@@ -2567,7 +2613,8 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                         )
                     if self._key.endswith("_symbol"):
                         return _trade_symbol(last) or None
-                    return round(_trade_value(last), 2)
+                    amount = _trade_value(last)
+                    return round(amount, 2) if amount is not None else None
                 else:
                     # last_trade_date, last_trade_symbol, last_trade_type, last_trade_value
                     if not trades_list:
@@ -2606,33 +2653,24 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                                 or last.get("transaction_type")
                             )
                         elif self._key == "last_trade_value":
-                            val = last.get("value") or last.get("cost_base") or last.get("amount")
-                            if val is not None:
-                                try:
-                                    return round(float(val), 2)
-                                except ValueError, TypeError:
-                                    pass
-                            # Compute from price * quantity
-                            price = last.get("price", 0)
-                            quantity = last.get("quantity", 0)
-                            if price and quantity:
-                                try:
-                                    return round(float(price) * float(quantity), 2)
-                                except ValueError, TypeError:
-                                    pass
-                            return None
+                            val = _finite_float(last.get("value"))
+                            return round(val, 2) if val is not None else None
                     except TypeError, ValueError, IndexError:
                         return None
             # Contributions sensors
             elif self._sub_key == "contributions":
-                summary = _get_contributions_summary(
-                    self._coordinator.data.get("cash_account_transactions", {})
-                )
+                summary = self._coordinator.data.get("contributions") or {}
+                cash = self._coordinator.data.get("cash_account_transactions") or {}
+                if self._key.startswith("net_investment_gain"):
+                    if cash.get("has_cash_accounts") is False or not (
+                        summary.get("contribution_count") or summary.get("withdrawal_count")
+                    ):
+                        return None
                 if self._key == "net_investment_gain":
                     # Portfolio value minus net contributions
                     portfolio_value = self._coordinator.data.get("report", {}).get("value")
-                    net_contrib = summary.get("net_contributions", 0)
-                    if portfolio_value is not None:
+                    net_contrib = summary.get("net_contributions")
+                    if portfolio_value is not None and net_contrib is not None:
                         try:
                             return round(float(portfolio_value) - float(net_contrib), 2)
                         except ValueError, TypeError:
@@ -2640,7 +2678,7 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     return None
                 elif self._key == "net_investment_gain_percent":
                     portfolio_value = self._coordinator.data.get("report", {}).get("value")
-                    net_contrib = summary.get("net_contributions", 0)
+                    net_contrib = summary.get("net_contributions")
                     if portfolio_value is not None and net_contrib and float(net_contrib) != 0:
                         try:
                             gain = float(portfolio_value) - float(net_contrib)
@@ -2689,17 +2727,15 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     dt = last.get("date_time") or last.get("date")
                     return str(dt)[:10] if dt else None
                 if self._key == "last_cash_transaction_amount":
-                    amt = last.get("amount")
-                    try:
-                        return round(float(amt), 2) if amt is not None else None
-                    except ValueError, TypeError:
-                        return None
+                    amount = analytics.monetary_amount_details(
+                        last, last.get("amount"), self._coordinator.portfolio_currency
+                    )["amount"]
+                    return round(amount, 2) if amount is not None else None
                 return None
             # Per-holding fundamentals (joined from user_instruments)
             elif self._key == "holding_fundamental":
                 lookup = self._coordinator.data.get("instrument_lookup", {})
-                holdings_list = self._coordinator.data.get("holdings", {}).get("holdings", [])
-                holding = _find_holding_by_symbol(holdings_list, self._local_name)
+                holding = _holding_index(self._coordinator).get(self._local_name)
                 if holding is None:
                     return None
                 instrument = analytics.lookup_instrument(lookup, holding) or {}
@@ -2729,6 +2765,8 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 trades_map = self._coordinator.data.get("holding_trades", {})
                 entry = trades_map.get(self._local_name)
                 if not isinstance(entry, dict):
+                    return None
+                if self._sub_key == "brokerage_paid" and entry.get("brokerage_complete") is False:
                     return None
                 trade_field_map = {
                     "last_trade_date": "last_date",
@@ -2780,25 +2818,19 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     watchlist_data.get("watchlist", []) if isinstance(watchlist_data, dict) else []
                 )
                 return _watchlist_metric(items, self._key)
-            # Watchlist per-instrument price + day change (W1)
             elif self._sub_key == "watchlist_instrument":
-                watchlist_data = self._coordinator.data.get("watchlist", {})
-                items = (
-                    watchlist_data.get("watchlist", []) if isinstance(watchlist_data, dict) else []
-                )
-                item = next(
-                    (
-                        it
-                        for it in items
-                        if isinstance(it, dict)
-                        and ((it.get("instrument") or {}).get("code") or it.get("code"))
-                        == self._local_name
-                    ),
-                    None,
-                )
+                listings, _ = _watchlist_index(self._coordinator)
+                item = listings.get(self._local_name)
                 if not isinstance(item, dict):
                     return None
                 price = item.get("price") or {}
+                if not isinstance(price, dict):
+                    return None
+                if (
+                    self._key != "watchlist_instrument_day_change_percent"
+                    and not _watchlist_currency(item)
+                ):
+                    return None
                 if self._key == "watchlist_instrument_price":
                     return price.get("value")
                 if self._key == "watchlist_instrument_day_change_percent":
@@ -2871,14 +2903,34 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 if self._key == "benchmark_currency_gain_percent":
                     return bench.get("currency_gain_percent")
                 if self._key == "benchmark_excess_return_percent":
-                    # Both percentages are since-inception (the benchmark call
-                    # uses the portfolio inception date as start_date), so a
-                    # simple difference is meaningful.
-                    report_data = self._coordinator.data.get("report", {})
-                    try:
-                        portfolio_pct = float(report_data.get("total_gain_percent"))
-                        benchmark_pct = float(bench.get("total_gain_percent"))
-                    except TypeError, ValueError:
+                    # The lifetime request includes fully sold positions. Either
+                    # slow endpoint can be cached independently of its sibling.
+                    lifetime = self._coordinator.data.get("all_time")
+                    if not isinstance(lifetime, dict) or lifetime.get("include_sales") is False:
+                        return None
+                    for boundary in ("start_date", "end_date"):
+                        value = lifetime.get(boundary)
+                        if not isinstance(value, str) or dt_util.parse_date(value) is None:
+                            return None
+                        if value != bench.get(boundary):
+                            return None
+                    annualised = lifetime.get("percentages_annualised")
+                    if (
+                        not isinstance(annualised, bool)
+                        or bench.get("percentages_annualised") is not annualised
+                    ):
+                        return None
+                    detail = self._coordinator.data.get("portfolio_detail") or {}
+                    method = lifetime.get("interest_method") or detail.get("interest_method")
+                    if (
+                        method
+                        and bench.get("interest_method")
+                        and method != bench["interest_method"]
+                    ):
+                        return None
+                    portfolio_pct = _finite_float(lifetime.get("total_gain_percent"))
+                    benchmark_pct = _finite_float(bench.get("total_gain_percent"))
+                    if portfolio_pct is None or benchmark_pct is None:
                         return None
                     return round(portfolio_pct - benchmark_pct, 2)
                 return None
@@ -2995,6 +3047,20 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         try:
             data = self._coordinator.data or {}
 
+            if self._sub_key == "index_comparison":
+                observed = (data.get("index_comparison") or {}).get("date")
+                return {"observation_date": observed} if observed else None
+
+            if self._sub_key == "portfolio_analytics" and self._key == "stale_price_count":
+                summary = data.get("portfolio_analytics")
+                if isinstance(summary, dict):
+                    return {
+                        "price_timestamp_coverage_percent": summary.get(
+                            "price_timestamp_coverage_percent"
+                        )
+                    }
+                return None
+
             # Portfolio value — holdings ranking, movers, cash and day change.
             if self._sub_key == "report" and self._key == "value":
                 report_data = data.get("report", {}) if isinstance(data.get("report"), dict) else {}
@@ -3002,8 +3068,12 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 holdings_list = (
                     holdings_data.get("holdings", []) if isinstance(holdings_data, dict) else []
                 )
-                portfolio_value = float(report_data.get("value", 0) or 0)
-                ranked = sorted(holdings_list, key=_get_holding_value, reverse=True)[:25]
+                portfolio_value = _finite_float(report_data.get("value"))
+                ranked = sorted(
+                    (h for h in holdings_list if _get_holding_value(h, None) is not None),
+                    key=_get_holding_value,
+                    reverse=True,
+                )[:25]
                 holdings_attr = []
                 for h in ranked:
                     value = _get_holding_value(h)
@@ -3014,11 +3084,17 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                             "percent": round(value / portfolio_value * 100, 2)
                             if portfolio_value
                             else None,
-                            "gain": round(_get_holding_gain(h), 2),
+                            "gain": round(gain, 2)
+                            if (gain := _get_holding_gain(h)) is not None
+                            else None,
                             "gain_percent": _get_holding_gain_percent(h),
                         }
                     )
-                by_gain = sorted(holdings_list, key=_get_holding_gain, reverse=True)
+                by_gain = sorted(
+                    (h for h in holdings_list if _get_holding_gain(h) is not None),
+                    key=_get_holding_gain,
+                    reverse=True,
+                )
                 top_gainers = [
                     {
                         "symbol": _get_holding_symbol(h),
@@ -3036,7 +3112,7 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     for h in reversed(by_gain[-5:])
                 ]
                 cash_summary = _get_cash_accounts_summary(report_data)
-                total_cash = cash_summary.get("total_cash_value", 0) or 0
+                total_cash = cash_summary.get("total_cash_value")
                 capital_gain = report_data.get("capital_gain")
                 cost_base = None
                 if capital_gain is not None:
@@ -3050,7 +3126,9 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     "top_gainers": top_gainers,
                     "top_losers": top_losers,
                     "cash_accounts": cash_summary.get("cash_accounts_count"),
-                    "equity_value": round(portfolio_value - float(total_cash), 2),
+                    "equity_value": round(portfolio_value - total_cash, 2)
+                    if portfolio_value is not None and total_cash is not None
+                    else None,
                     "total_cash_value": cash_summary.get("total_cash_value"),
                     "cost_base": cost_base,
                     "day_change_amount": one_day.get("total_gain"),
@@ -3091,7 +3169,11 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     holdings_data.get("holdings", []) if isinstance(holdings_data, dict) else []
                 )
                 portfolio_value = float(holdings_data.get("value", 0) or 0)
-                ranked = sorted(holdings_list, key=_get_holding_value, reverse=True)[:25]
+                ranked = sorted(
+                    (h for h in holdings_list if _get_holding_value(h, None) is not None),
+                    key=_get_holding_value,
+                    reverse=True,
+                )[:25]
                 return {
                     "holdings": [
                         {
@@ -3100,7 +3182,9 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                             "percent": round(_get_holding_value(h) / portfolio_value * 100, 2)
                             if portfolio_value
                             else None,
-                            "gain": round(_get_holding_gain(h), 2),
+                            "gain": round(gain, 2)
+                            if (gain := _get_holding_gain(h)) is not None
+                            else None,
                         }
                         for h in ranked
                     ]
@@ -3113,26 +3197,17 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     if isinstance(data.get("income_report"), dict)
                     else {}
                 )
-                payouts = (income_data.get("payouts", []) or []) + (
-                    income_data.get("upcoming_payouts", []) or []
-                )
-                today_iso = self._coordinator.current_date.isoformat()
-                upcoming = []
-                for p in payouts:
-                    if not isinstance(p, dict):
-                        continue
-                    ex = p.get("goes_ex_on") or p.get("ex_date") or p.get("paid_on")
-                    if ex and str(ex)[:10] >= today_iso:
-                        upcoming.append((str(ex)[:10], p))
+                upcoming = _upcoming_payments(income_data, self._coordinator.current_date)
                 if not upcoming:
                     return None
-                upcoming.sort(key=lambda x: x[0])
                 _, nxt = upcoming[0]
                 return {
                     "ex_date": nxt.get("goes_ex_on") or nxt.get("ex_date"),
                     "pay_date": nxt.get("pay_date") or nxt.get("paid_on"),
                     "franking_credits": nxt.get("franking_credits"),
-                    "gross_amount": nxt.get("gross_amount") or nxt.get("amount"),
+                    "gross_amount": analytics.monetary_amount_details(
+                        nxt, nxt.get("gross_amount"), self._coordinator.portfolio_currency
+                    )["amount"],
                     "state": nxt.get("state") or nxt.get("status"),
                     "company": (
                         nxt.get("company_name") or nxt.get("symbol") or nxt.get("instrument_code")
@@ -3140,10 +3215,13 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                     "all_upcoming": [
                         {
                             "symbol": p.get("symbol") or p.get("instrument_code"),
-                            "ex_date": ex,
-                            "amount": p.get("amount") or p.get("gross_amount"),
+                            "ex_date": analytics.payout_ex_date(p),
+                            "pay_date": analytics.payout_pay_date(p),
+                            **analytics.monetary_amount_details(
+                                p, p.get("amount"), self._coordinator.portfolio_currency
+                            ),
                         }
-                        for ex, p in upcoming[:25]
+                        for _, p in upcoming[:25]
                     ],
                 }
 
@@ -3185,8 +3263,7 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
 
             # Last Trade — the most recent trade's detail.
             if self._sub_key == "trades" and self._key == "last_trade_value":
-                trades_data = data.get("trades", {})
-                trades_list = trades_data.get("trades", []) if isinstance(trades_data, dict) else []
+                trades_list = _trades_for_metrics(self._coordinator)
                 if not trades_list:
                     return None
                 last = sorted(
@@ -3202,10 +3279,10 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 return {
                     "quantity": last.get("quantity"),
                     "price": last.get("price"),
-                    "brokerage": last.get("brokerage") or last.get("fee") or last.get("commission"),
+                    "brokerage": analytics.trade_brokerage(last),
                     "market": last.get("market")
                     or (last.get("instrument", {}) or {}).get("market_code"),
-                    "value": last.get("value") or last.get("cost_base") or last.get("amount"),
+                    "value": _finite_float(last.get("value")),
                     "type": last.get("transaction_type")
                     or last.get("trade_type")
                     or last.get("type"),
@@ -3292,6 +3369,13 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
     @property
     def native_unit_of_measurement(self):
         """Return the native unit of measurement of the sensor."""
+        if (
+            self._sub_key == "watchlist_instrument"
+            and self._key != "watchlist_instrument_day_change_percent"
+        ):
+            listings, _ = _watchlist_index(self._coordinator)
+            if row := listings.get(self._local_name):
+                return _watchlist_currency(row)
         if self._uses_portfolio_currency:
             return self._coordinator.portfolio_currency
         return self._native_unit_of_measurement
@@ -3329,7 +3413,7 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
         if not self._coordinator.data:
             # Very first poll cycle, before any data exists.
             return self._coordinator.last_update_success
-        backing = _BACKING_KEYS.get(self._device_group) or _BACKING_KEYS.get(self._sub_key)
+        backing = _BACKING_KEYS.get(self._sub_key) or _BACKING_KEYS.get(self._device_group)
         if backing and backing not in self._coordinator.data:
             return False
         present = self._dynamic_item_present()

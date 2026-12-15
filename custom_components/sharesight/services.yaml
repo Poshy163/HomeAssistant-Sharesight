@@ -32,6 +32,14 @@ get_holdings:
             - value
             - capital_gain
             - capital_gain_percent
+            - payout_gain
+            - payout_gain_percent
+            - currency_gain
+            - currency_gain_percent
+            - total_gain
+            - total_gain_percent
+            - weight_percent
+            - unconfirmed_transactions
             - symbol
     limit:
       required: false
@@ -92,7 +100,27 @@ generate_performance_report:
     grouping:
       required: false
       selector:
-        text:
+        select:
+          custom_value: true
+          options:
+            - broker
+            - country
+            - currency
+            - custom_group
+            - industry_classification
+            - investment_type
+            - market
+            - portfolio
+            - sector_classification
+            - ungrouped
+    custom_group_id:
+      required: false
+      example: 123
+      selector:
+        number:
+          min: 1
+          step: 1
+          mode: box
     consolidated:
       required: false
       selector:
@@ -101,6 +129,16 @@ generate_performance_report:
       required: false
       selector:
         boolean:
+    labels:
+      required: false
+      selector:
+        text:
+          multiple: true
+    benchmark_code:
+      required: false
+      example: SPY.NYSE
+      selector:
+        text:
 
 get_instrument_fundamentals:
   fields:
@@ -201,3 +239,209 @@ get_portfolio_value:
       selector:
         device:
           integration: sharesight
+
+get_labels:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: sharesight
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: sharesight
+    label:
+      required: false
+      example: Long term
+      selector:
+        text:
+    consolidated:
+      required: false
+      selector:
+        boolean:
+
+get_groups:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: sharesight
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: sharesight
+
+get_performance_index:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: sharesight
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: sharesight
+    start_date:
+      required: true
+      selector:
+        date:
+    end_date:
+      required: true
+      selector:
+        date:
+    grouping:
+      required: false
+      selector:
+        select:
+          options:
+            - country
+            - currency
+            - custom_group
+            - industry_classification
+            - investment_type
+            - market
+            - portfolio
+            - sector_classification
+            - ungrouped
+    custom_group_id:
+      required: false
+      example: 123
+      selector:
+        number:
+          min: 1
+          step: 1
+          mode: box
+    consolidated:
+      required: false
+      selector:
+        boolean:
+    benchmark_code:
+      required: false
+      example: SPY.NYSE
+      selector:
+        text:
+
+get_historical_valuation:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: sharesight
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: sharesight
+    balance_date:
+      required: true
+      selector:
+        date:
+    grouping:
+      required: false
+      selector:
+        select:
+          options:
+            - country
+            - custom_group
+            - industry_classification
+            - investment_type
+            - market
+            - portfolio
+            - sector_classification
+            - ungrouped
+    custom_group_id:
+      required: false
+      example: 123
+      selector:
+        number:
+          min: 1
+          step: 1
+          mode: box
+    consolidated:
+      required: false
+      selector:
+        boolean:
+    include_sales:
+      required: false
+      selector:
+        boolean:
+
+get_historical_diversity:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: sharesight
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: sharesight
+    date:
+      required: true
+      selector:
+        date:
+    grouping:
+      required: false
+      selector:
+        select:
+          options:
+            - country
+            - custom_group
+            - industry_classification
+            - investment_type
+            - market
+            - portfolio
+            - sector_classification
+            - ungrouped
+    custom_group_id:
+      required: false
+      example: 123
+      selector:
+        number:
+          min: 1
+          step: 1
+          mode: box
+    consolidated:
+      required: false
+      selector:
+        boolean:
+
+get_investment_maturities:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: sharesight
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: sharesight
+
+get_coupon_rates:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: sharesight
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: sharesight
+    investment_code:
+      required: true
+      example: "BOND01"
+      selector:
+        text:

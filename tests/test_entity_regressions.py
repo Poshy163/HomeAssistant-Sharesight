@@ -226,6 +226,33 @@ def test_instrument_currency_unit_does_not_follow_portfolio_currency() -> None:
     assert price.native_unit_of_measurement == "USD"
 
 
+def test_watchlist_duplicate_codes_keep_prices_and_currency_across_refreshes():
+    first = {
+        "instrument": {"id": 48, "code": "DUP", "market_code": "ASX"},
+        "price": {"value": 10, "currency": {"code": "AUD"}},
+    }
+    second = {
+        "instrument": {"code": "DUP", "market_code": "LSE"},
+        "price": {"value": 75, "currency": {"code": "GBP"}},
+    }
+    unidentified = {"code": "DUP", "price": {"value": 999}}
+    coordinator = _coordinator(data={"watchlist": {"watchlist": [first, second, unidentified]}})
+    listings, aliases = sensor_module._watchlist_index(coordinator)
+    assert set(listings) == {"instrument:48", "LSE:DUP"}
+    assert aliases["DUP"] is None
+    entry = _entry()
+    description = _description(
+        WATCHLIST_INSTRUMENT_SENSOR_DESCRIPTIONS, "watchlist_instrument_price"
+    )
+    asx, lse = [_sensor(description, entry, coordinator, local_name=key) for key in listings]
+    assert (asx.native_value, asx.native_unit_of_measurement) == (10, "AUD")
+    assert (lse.native_value, lse.native_unit_of_measurement) == (75, "GBP")
+    coordinator.data = {"watchlist": {"watchlist": [second, first]}}
+    assert (asx.native_value, lse.native_value) == (10, 75)
+    coordinator.data = {"watchlist": {"watchlist": [first]}}
+    assert lse.available is False
+
+
 @pytest.mark.parametrize(
     ("description", "data", "local_name"),
     [
@@ -852,7 +879,7 @@ def test_pay_and_ex_dates_emit_two_distinct_deduplicated_events() -> None:
     ]
 
 
-def test_calendar_uses_live_currency_and_coordinator_current_date() -> None:
+def test_calendar_uses_live_currency_and_home_assistant_date(monkeypatch) -> None:
     coordinator = _coordinator(
         data={
             "income_report": {
@@ -872,11 +899,14 @@ def test_calendar_uses_live_currency_and_coordinator_current_date() -> None:
     )
     calendar = SharesightDividendCalendar(coordinator, PORTFOLIO_ID, False)
 
+    from homeassistant.util import dt as dt_util
+
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 8, 27, tzinfo=UTC))
     assert calendar.event is not None
     assert calendar.event.summary.endswith("12.50 AUD")
     coordinator.portfolio_currency = "NZD"
     assert calendar.event.summary.endswith("12.50 NZD")
-    coordinator.current_date = date(2026, 8, 29)
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 8, 29, tzinfo=UTC))
     assert calendar.event is None
 
 
@@ -891,7 +921,7 @@ def test_portfolio_today_uses_the_portfolio_timezone(monkeypatch) -> None:
         lambda: datetime(2026, 8, 27, 13, 30, tzinfo=UTC),
     )
 
-    assert coordinator._portfolio_today() == date(2026, 8, 28)
+    assert coordinator.portfolio_today() == date(2026, 8, 28)
 
 
 @pytest.mark.parametrize(
@@ -904,6 +934,10 @@ def test_statistics_backfill_resolves_account_scoped_value_sensor(
     """Standard and sandbox portfolios with the same id must not share history."""
 
     class FakeRegistry:
+        def async_get(self, entity_id):
+            assert entity_id == "sensor.portfolio_value"
+            return SimpleNamespace(config_entry_id="entry-1", disabled_by=None)
+
         def async_get_entity_id(self, domain, platform, unique_id):
             assert (domain, platform, unique_id) == (
                 "sensor",
@@ -917,7 +951,7 @@ def test_statistics_backfill_resolves_account_scoped_value_sensor(
         "async_get",
         lambda _hass: FakeRegistry(),
     )
-    entry = SimpleNamespace(data={"account_type": account_type})
+    entry = SimpleNamespace(entry_id="entry-1", data={"account_type": account_type})
 
     assert (
         statistics_import._value_sensor_entity_id(object(), entry, PORTFOLIO_ID)
