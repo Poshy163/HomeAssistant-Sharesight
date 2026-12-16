@@ -1655,17 +1655,19 @@ class SharesightSensor(SharesightBaseEntity, SensorEntity):
                 horizon = 30 if self._key == "upcoming_maturities_30d" else 90
                 return sum(0 <= (day - today).days <= horizon for day in days)
             if self._key == "start_value":
-                opening = analytics.opening_valuation(
-                    data.get(self._sub_key) or {},
+                report = data.get(self._sub_key) or {}
+                if (explicit := _finite_float(report.get("start_value"))) is not None:
+                    return explicit
+                # The dated close is validated for this window by the coordinator.
+                # A sampled chart may still carry a provisional close.
+                values = data.get("opening_values") or {}
+                if (verified := _finite_float(values.get(self._sub_key))) is not None:
+                    return verified
+                return analytics.opening_valuation(
+                    report,
                     data.get("value_series"),
                     self._coordinator.current_date,
                     self._coordinator.portfolio_currency,
-                )
-                if opening is not None:
-                    return opening
-                values = data.get("opening_values")
-                return (
-                    _finite_float(values.get(self._sub_key)) if isinstance(values, dict) else None
                 )
             if self._extension_key == "Extension":
                 # Used for one-day, one-week, one-month, ytd and current financial year

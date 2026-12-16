@@ -199,9 +199,14 @@ def test_opening_fallback_matches_period_and_preserves_verified_zero():
     coord.data["opening_values"]["one-week"] = 42
     assert value.native_value == 42
     coord.data["value_series"] = {"values": {prior: 0}}
-    assert value.native_value == 0
+    assert value.native_value == 42
     coord.data["value_series"] = {"values": {prior: 71}}
+    assert value.native_value == 42
+    coord.data["opening_values"]["one-week"] = 0
+    assert value.native_value == 0
+    coord.data["opening_values"].clear()
     assert value.native_value == 71
+    coord.data["opening_values"]["one-week"] = 42
     report["start_value"] = 0
     assert value.native_value == 0
 

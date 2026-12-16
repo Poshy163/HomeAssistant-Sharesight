@@ -40,7 +40,7 @@ for the `DeviceInfo` dataclass introduced in 2026.11. The integration declares t
 
 ---
 
-## Upgrading to 2.8.1
+## Upgrading to 2.8.2
 
 Home Assistant can show your main portfolio after validating its details,
 the portfolio list and the current performance report. Other periods, cash
@@ -475,16 +475,25 @@ the separate market-metadata endpoint.
 | Cash Drag | Cash as a percent of total portfolio value |
 | Stale Price Count | Holdings with a price timestamp more than three days old. The `price_timestamp_coverage_percent` attribute shows what percentage of holdings had a usable timestamp. |
 
-Opening-value sensors use an explicit opening valuation or the exact prior-day
-close for an unfiltered portfolio. If the chart skips that date, the integration
-requests a dated valuation in the background for enabled day, week, month,
-financial-year and calendar-year opening sensors. Matching dates share one
-request. Up to five additional requests run per portfolio day or entry reload,
-through the shared request gate. The integration checks the portfolio, date
-and any currency returned, and never requests a pre-inception valuation.
-Missing or ambiguous values stay unknown. The all-time opening can remain
-unknown when Sharesight omits it. Deposits and withdrawals prevent inferring
-an opening value from the ending balance and reported gain.
+Opening-value sensors use Sharesight's explicit opening balance when available.
+Otherwise, an enabled period starting today uses yesterday's dated portfolio
+valuation. An exact chart point can supply a provisional value while the
+request runs. Sharesight sometimes revises a close after overseas markets
+settle. The integration confirms yesterday's close on the next successful
+poll, then checks it again on the first successful poll at least an hour
+after the last attempt. A failed check leaves the last verified value in place.
+
+For older dates, an exact chart point avoids a dated request. The day, week,
+month, financial-year and calendar-year sensors share a single read per
+distinct date. Up to five initial background reads run per portfolio day
+or entry reload. Only yesterday's close is rechecked. A correction updates
+current sensors and leaves earlier Recorder samples intact. Diagnostics under
+`coordinator.previous_close_checks` count requests, verified results and
+revisions for the current portfolio day since the entry loaded.
+
+The integration checks the portfolio, date and any currency returned. It
+skips pre-inception dates. Missing or ambiguous values stay unknown. Deposits
+and withdrawals prevent inferring an opening balance from a gain.
 
 ### Portfolio balance history
 

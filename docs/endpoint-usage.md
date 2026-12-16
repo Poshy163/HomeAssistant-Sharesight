@@ -75,7 +75,7 @@ actual HTTP method, `GET`. Typed-client coverage reflects `Sharesight-API`
 | GET | `/portfolios/:portfolio_id/performance.json` | 2.0.0<br>2.1.0 | HA windowed polling and on-demand performance fallback + typed client; used only after explicit V3 406 |
 | GET | `/portfolios/:portfolio_id/trades.json` | 2.0.0<br>2.1.0 | HA optional poll + typed client; preferred over internal V3 equivalent |
 | GET | `/portfolios/:portfolio_id/unrealised_cgt.json` | 2.0.0<br>2.1.0 | HA optional AU-only poll + typed client |
-| GET | `/portfolios/:portfolio_id/valuation.json` | 2.0.0<br>2.1.0 | HA `get_historical_valuation` and deduplicated prior-day closes when enabled period sensors lack exact opening values |
+| GET | `/portfolios/:portfolio_id/valuation.json` | 2.0.0<br>2.1.0 | HA `get_historical_valuation` and shared opening balances for enabled periods. Yesterday’s close is confirmed on the next healthy poll and rechecked at most hourly after that |
 | DELETE | `/portfolios/{id}.json` | 2.0.0 | Excluded — destructive portfolio mutation; generic client only |
 | GET | `/portfolios/{id}.json` | 2.0.0<br>2.1.0 | HA setup fallback + typed client; bare V2 shape/date normalised |
 | PUT | `/portfolios/{id}.json` | 2.0.0 | Excluded — portfolio mutation; generic client only |

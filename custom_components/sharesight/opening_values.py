@@ -1,14 +1,16 @@
-"""Fill missing opening values using dated, portfolio-scoped closing balances."""
+"""Resolve portfolio opening balances and track revisions to yesterday's close."""
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import date, timedelta
 import logging
 import math
 from time import monotonic
 from typing import Any
 
+import aiohttp
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
@@ -17,6 +19,8 @@ from . import analytics
 from .data import SharesightConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
+
+_RECHECK_SECONDS = 3600
 
 # Whole-life performance excludes sales and has no verified pre-inception close.
 _PERIODS = {
@@ -29,7 +33,7 @@ _PERIODS = {
 
 
 def _targets(data: dict, today: date, portfolio_id: str, currency: str) -> dict[str, str]:
-    """Find exact missing dates for eligible whole-portfolio periods only."""
+    """Reconcile yesterday even when a sampled chart already includes that date."""
     detail = data.get("portfolio_detail") or {}
     if detail.get("consolidated"):
         return {}
@@ -45,8 +49,6 @@ def _targets(data: dict, today: date, portfolio_id: str, currency: str) -> dict[
             or report.get("labels")
             or report.get("consolidated")
             or analytics.record_currency_code(report) != currency
-            or analytics.opening_valuation(report, data.get("value_series"), today, currency)
-            is not None
         ):
             continue
         try:
@@ -58,7 +60,11 @@ def _targets(data: dict, today: date, portfolio_id: str, currency: str) -> dict[
                 continue
         except KeyError, ValueError, TypeError:
             continue
-        result[key] = prior.isoformat()
+        # Charts refresh more slowly and can still show a provisional close.
+        # For older periods, an exact chart point avoids an extra dated read.
+        series = None if start == today else data.get("value_series")
+        if analytics.opening_valuation(report, series, today, currency) is None:
+            result[key] = prior.isoformat()
     return result
 
 
@@ -86,79 +92,134 @@ def _closing_value(response: Any, pid: str, day: str, currency: str) -> float | 
         return None
 
 
+@dataclass(slots=True)
+class _CloseSchedule:
+    """One confirmation on the next successful poll, then at most hourly."""
+
+    last_poll: int | None = None
+    next_check: float = 0.0
+    attempts: int = 0
+    verified: int = 0
+    revisions: int = 0
+
+    def due_for_poll(self, poll: int) -> bool:
+        """Evaluate once per successful poll, even if listeners fire again later."""
+        if poll == self.last_poll:
+            return False
+        self.last_poll = poll
+        return monotonic() >= self.next_check
+
+    def start(self) -> None:
+        self.attempts += 1
+        # Failed or malformed reads also wait a full interval before retrying.
+        self.next_check = monotonic() + _RECHECK_SECONDS
+
+    def accept(self, changed: bool) -> None:
+        self.verified += 1
+        self.revisions += int(changed)
+        if self.attempts == 1:
+            self.next_check = 0.0
+
+    def summary(self) -> dict[str, int]:
+        return {"attempts": self.attempts, "verified": self.verified, "revisions": self.revisions}
+
+
 @callback
 def async_track_openings(hass: HomeAssistant, entry: SharesightConfigEntry) -> None:
-    """Share dated reads across windows, outside setup and scheduled refreshes."""
+    """Share opening reads without blocking setup or advancing the regular poll."""
     coord = entry.runtime_data.coordinator
     pid = str(coord.portfolio_id)
     cache: dict[str, float] = {}
     attempted: set[str] = set()
     context = None
     running: asyncio.Task | None = None
+    schedule = _CloseSchedule()
 
-    def current_context():
+    def current_context() -> tuple[date, str, str | None]:
         return (coord.current_date, coord.portfolio_currency, coord._timezone_name)
 
-    async def resolve(dates: list[str], generation: tuple) -> None:
+    def healthy() -> bool:
+        return (
+            coord.last_update_success
+            and not coord.is_degraded
+            and not getattr(coord, "_shutdown_requested", False)
+            and coord.portfolio_today() == coord.current_date
+        )
+
+    async def resolve(dates: list[str], yesterday: str, cycle: _CloseSchedule) -> None:
         nonlocal running
         started = monotonic()
+        changed = False
         try:
-            # One at a time, through the same application-wide report gate.
             for day in dates:
                 if (
-                    generation != current_context()
-                    or coord.portfolio_today() != generation[0]
-                    or coord.is_degraded
-                    or not coord.last_update_success
+                    cycle is not schedule
+                    or context != current_context()
+                    or not healthy()
                     or coord.lockout_seconds_remaining
                 ):
-                    return
-                attempted.add(day)
-                response = await coord.async_get_historical_breakdown(
-                    "valuation", {"balance_date": day}
-                )
-                if generation != current_context() or coord.portfolio_today() != generation[0]:
-                    return
-                if isinstance(response, dict) and "error" in response:
-                    # Avoid repeatedly probing an unavailable report or entitlement.
-                    attempted.update(dates)
                     break
-                value = _closing_value(response, pid, day, generation[1])
-                if value is not None:
+                recent = day == yesterday
+                if recent:
+                    cycle.start()
+                    coord.previous_close_checks = cycle.summary()
+                else:
+                    attempted.add(day)
+                try:
+                    response = await coord.async_get_historical_breakdown(
+                        "valuation", {"balance_date": day}
+                    )
+                except (HomeAssistantError, OSError, aiohttp.ClientError) as err:
+                    _LOGGER.debug("Opening valuation unavailable (%s)", type(err).__name__)
+                    break
+                if cycle is not schedule or context != current_context() or not healthy():
+                    break
+                if isinstance(response, dict) and "error" in response:
+                    # An unavailable entitlement should not be probed every hour.
+                    if response.get("status") in (403, 406) and not coord.lockout_seconds_remaining:
+                        cycle.next_check = math.inf
+                        attempted.update(dates)
+                    break
+                value = _closing_value(response, pid, day, coord.portfolio_currency)
+                if value is None:
+                    continue
+                if recent:
+                    cycle.accept(day in cache and cache[day] != value)
+                    coord.previous_close_checks = cycle.summary()
+                if cache.get(day) != value:
                     cache[day] = value
-        except (HomeAssistantError, OSError) as err:
-            attempted.update(dates)
-            _LOGGER.debug("Opening valuations unavailable (%s)", type(err).__name__)
+                    changed = True
         finally:
             running = None
             coord.opening_values_pending = False
-        if (
-            generation == current_context()
-            and coord.portfolio_today() == generation[0]
-            and not coord.is_degraded
-            and coord.last_update_success
-        ):
+        if cycle is schedule and context == current_context() and healthy():
             if coord._poll_count == 1:
                 coord.startup_timings["opening_reads"] = round(monotonic() - started, 3)
-            if cache:
-                # No poll, activity generation, history rewrite or timer reset.
+            if changed:
+                # Never advance the poll clock or rewrite historical samples.
                 coord.async_update_listeners()
 
     @callback
     def refresh() -> None:
-        nonlocal context, running
-        if coord.is_degraded or not coord.last_update_success or not coord.data:
+        nonlocal context, running, schedule
+        if not coord.data or not healthy():
             return
         generation = current_context()
         if generation != context:
             context = generation
             cache.clear()
             attempted.clear()
+            schedule = _CloseSchedule()
+            coord.previous_close_checks = schedule.summary()
         targets = _targets(coord.data, generation[0], pid, generation[1])
         coord.data["opening_values"] = {
             key: cache[day] for key, day in targets.items() if day in cache
         }
-        if running is not None or not set(targets.values()) - attempted:
+        if running is not None or coord.lockout_seconds_remaining:
+            return
+        yesterday = (generation[0] - timedelta(days=1)).isoformat()
+        due = set(targets.values()) - attempted
+        if not due:
             return
         enabled = {
             _PERIODS[row.translation_key]
@@ -166,14 +227,17 @@ def async_track_openings(hass: HomeAssistant, entry: SharesightConfigEntry) -> N
             if row.translation_key in _PERIODS and row.disabled_by is None
         }
         dates = list(
-            dict.fromkeys(
-                day for key, day in targets.items() if key in enabled and day not in attempted
-            )
+            dict.fromkeys(day for key, day in targets.items() if key in enabled and day in due)
         )
-        if dates and not coord.lockout_seconds_remaining:
+        if yesterday in dates and not schedule.due_for_poll(coord._poll_count):
+            dates.remove(yesterday)
+        if dates:
             coord.opening_values_pending = True
             running = entry.async_create_background_task(
-                hass, resolve(dates, generation), "sharesight_opening_values"
+                hass,
+                resolve(dates, yesterday, schedule),
+                "sharesight_opening_values",
+                eager_start=False,
             )
 
     entry.async_on_unload(coord.async_add_listener(refresh))

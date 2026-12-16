@@ -322,6 +322,7 @@ class SharesightCoordinator(TimestampDataUpdateCoordinator[dict[str, Any]]):
         # on every non-raising poll, degraded ones included, so it cannot
         # answer "how old is this number?".
         self.data_timestamp: datetime | None = None
+        self.previous_close_checks: dict[str, int] = {}
         self._degraded_polls: int = 0
         self.degraded_reason: str | None = None
 

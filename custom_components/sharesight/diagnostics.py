@@ -149,6 +149,7 @@ async def async_get_config_entry_diagnostics(
         },
         "poll_count": coordinator._poll_count,
         "startup_pending": getattr(coordinator, "startup_pending", False),
+        "previous_close_checks": dict(getattr(coordinator, "previous_close_checks", {})),
         "opening_values_pending": getattr(coordinator, "opening_values_pending", False),
         "startup_seconds": dict(getattr(coordinator, "startup_timings", {})),
         "stale_sources": sorted(
